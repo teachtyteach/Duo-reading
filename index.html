@@ -945,7 +945,7 @@ const FONTS=[
  ['georgia','Georgia',"Georgia,'Times New Roman',serif"],
  ['dyslexic','OpenDyslexic',"'OpenDyslexic',system-ui,sans-serif"]
 ];
-const DEF={theme:'original',font:'newyork',size:19,lh:1.5,margin:28,mode:'auto',justify:'auto',turn:'curl',dropcaps:true,foldCover:true,goal:15,pencil:true,spreadPics:true,hingeAdj:0,autoHide:4,haptics:true,pageSound:true,ambient:'off',ambVol:.6,lamp:1,clock:true,pageNums:'book',remind:false,remindTime:'19:30',appIcon:'',bedtime:'off',bedStart:'21:30',bedEnd:'06:30',warm:.35,dim:.15};
+const DEF={theme:'original',font:'newyork',size:19,lh:1.5,margin:28,mode:'auto',justify:'auto',turn:'curl',dropcaps:true,foldCover:true,goal:15,pencil:true,spreadPics:true,hingeAdj:0,autoHide:4,haptics:true,pageSound:true,ambient:'off',ambVol:.6,lamp:1,clock:true,pageNums:'book',icloud:true,liveActivity:true,remind:false,remindTime:'19:30',appIcon:'',bedtime:'off',bedStart:'21:30',bedEnd:'06:30',warm:.35,dim:.15};
 const S={set:Object.assign({},DEF,LS.get('dr.settings',{})),progress:LS.get('dr.progress',{}),meta:LS.get('dr.meta',{}),hl:LS.get('dr.hl',{}),bm:LS.get('dr.bm',{}),
   stats:LS.get('dr.stats',{days:{}}),ink:LS.get('dr.ink',{}),imgSize:new Map(),spreads:[],penMode:false,tool:'pen',penColor:{pen:'ink',hi:'#ffd60a'},undo:[],inkDrawn:[],rate:LS.get('dr.rate',17),last:LS.get('dr.last',null),filter:'all',
   books:[],mem:[],book:null,rec:null,ch:0,page:0,pages:1,cols:1,step:1,ncols:1,colW:1,g:0,off:0,nextOff:0,idx:[],len:0,chrome:true,turned:false,anim:null,lastAct:Date.now(),lastTurn:0};
@@ -1373,7 +1373,7 @@ function stateOf(b){const m=S.meta[b.id]||{};if(m.finished)return'finished';if(p
 async function loadLibrary(){
   const recs=await allBooks();
   S.books=[SAMPLE,...recs];renderLibrary();
-  setTimeout(()=>autoCovers(),2500);
+  setTimeout(()=>autoCovers(),2500);cloudBooksSoon();
 }
 function sortBooks(list){return list.slice().sort((a,b)=>((prog(b.id).t||b.added||0)-(prog(a.id).t||a.added||0)))}
 function glowOf(r){if(r.cover)return'rgba(255,255,255,.18)';const h=hash(r.title+(r.author||'')),pal=r.kind==='sample'?PAL[0]:PAL[h%PAL.length];return pal[1]}
@@ -1448,7 +1448,7 @@ function bookSheet(b){
     if(a==='reset'){delete S.progress[b.id];m.finished=false;saveP();saveMeta();toast('Back to the beginning');renderLibrary();closeSheets();return}
     if(a==='rm'){
       if(!el.dataset.sure){el.dataset.sure=1;el.textContent='Tap again to remove';return}
-      await delBook(b.id);delCache(b.id);delete S.progress[b.id];delete S.meta[b.id];delete S.hl[b.id];delete S.bm[b.id];saveP();saveMeta();saveHL();saveBM();
+      await delBook(b.id);delCache(b.id);tomb(b.id);if(NATIVE)native({type:'cloudDeleteBook',id:b.id});delete S.progress[b.id];delete S.meta[b.id];delete S.hl[b.id];delete S.bm[b.id];saveP();saveMeta();saveHL();saveBM();
       if(S.last===b.id){S.last=null;LS.set('dr.last',null)}
       closeSheets();toast('Removed');loadLibrary();
     }
@@ -1602,7 +1602,7 @@ async function openBook(rec,fromEl){
     if(pr&&pr.ch!=null){const ch=Math.min(pr.ch,b.chapters.length-1);renderChapter(ch,pr.off!=null?{off:pr.off}:{frac:pr.frac||0})}
     else renderChapter(0,{});
     if(fly){const wait=Math.max(0,380-(performance.now()-t0));setTimeout(()=>landFlyer(fly),wait)}
-    $('#recap').hidden=true;setTimeout(()=>maybeRecap(prSnap),fly?900:200);
+    $('#recap').hidden=true;setTimeout(()=>maybeRecap(prSnap),fly?900:200);setTimeout(()=>sendSession(true,true),1200);
     if(S.set.ambient&&S.set.ambient!=='off')startAmbient(S.set.ambient);
     native({type:'reading',on:true});
     try{wake=await navigator.wakeLock?.request('screen')}catch(_){}
@@ -1611,7 +1611,7 @@ async function openBook(rec,fromEl){
 }
 function getDocFor(b,i){if(!b.docs[i])b.docs[i]=new DOMParser().parseFromString('<!doctype html><body>'+b.chapters[i].html,'text/html');return b.docs[i]}
 function closeBook(){
-  finishAnim();closeSheets();save();saveStats();setPen(false);native({type:'reading',on:false});if(TTS.on)ttsStop();stopAmbient();$('#recap').hidden=true;$('#mnotes').innerHTML='';setTimeout(()=>checkSeals(),900);
+  finishAnim();closeSheets();save();saveStats();setPen(false);native({type:'reading',on:false});if(TTS.on)ttsStop();stopAmbient();sendSession(false);$('#recap').hidden=true;$('#mnotes').innerHTML='';setTimeout(()=>checkSeals(),900);
   reader.hidden=true;$('#library').hidden=false;document.body.classList.remove('reading');document.querySelector('meta[name=theme-color]').setAttribute('content','#0b0b0f');
   (S.book?.urls||[]).forEach(u=>URL.revokeObjectURL(u));S.book=null;S.rec=null;flow.innerHTML='';
   try{wake&&wake.release()}catch(_){}wake=null;
@@ -1784,7 +1784,7 @@ function atEnd(){return S.ch===S.book.chapters.length-1&&S.page===S.pages-1}
 function bookPct(){return atEnd()?1:Math.min(1,globalOff()/S.book.total)}
 function update(){
   const p=S.page,bk=S.set.pageNums==='book';
-  notePages();renderClock();reader.classList.toggle('bookpn',bk);
+  notePages();renderClock();reader.classList.toggle('bookpn',bk);sendSession(true);
   if(S.cols===2){$('#folioL').textContent=bk?bookPage(2*p):2*p+1;$('#folioR').textContent=2*p+2<=S.ncols?(bk?bookPage(2*p+1):2*p+2):''}
   const chLeft=Math.max(0,S.book.lens[S.ch]-S.off)/S.rate;
   const left=S.pages-1-p;
@@ -2388,7 +2388,7 @@ function pageBookmarks(){if(!S.rec||!S.bm[S.rec.id])return[];const end=S.page>=S
 $('#bmBtn').onclick=()=>{
   const here=pageBookmarks(),list=S.bm[S.rec.id];
   haptic();
-  if(here.length){S.bm[S.rec.id]=list.filter(m=>!here.includes(m));toast('Bookmark removed')}
+  if(here.length){here.forEach(m=>tomb(m.id));S.bm[S.rec.id]=list.filter(m=>!here.includes(m));toast('Bookmark removed')}
   else{list.push({id:uid(),ch:S.ch,off:S.off,text:snippetAt(S.ch,S.off,90),t:Date.now()});toast('Page bookmarked')}
   saveBM();update();
 };
@@ -2463,7 +2463,7 @@ function openHighlight(id,focusNote){
   $('#hlBody').querySelectorAll('[data-a]').forEach(b=>b.onclick=async()=>{
     if(b.dataset.a==='copy'){try{await navigator.clipboard.writeText(h.text);toast('Copied')}catch(_){}}
     if(b.dataset.a==='define'){define(h.text)}
-    if(b.dataset.a==='del'){S.hl[S.rec.id]=S.hl[S.rec.id].filter(x=>x.id!==id);saveHL();closeSheets();rerender();toast('Highlight deleted')}
+    if(b.dataset.a==='del'){tomb(id);S.hl[S.rec.id]=S.hl[S.rec.id].filter(x=>x.id!==id);saveHL();closeSheets();rerender();toast('Highlight deleted')}
   });
   if(!$('#hlSheet').classList.contains('open'))openSheet('#hlSheet');
   if(focusNote)setTimeout(()=>$('#noteTxt').focus(),360);
@@ -2815,7 +2815,7 @@ async function setCover(b,url){
   const im=await netGet(url,'blob');
   if(!im.buf||im.buf.byteLength<2500)throw new Error('tiny');
   const recs=await allBooks(),r=recs.find(x=>x.id===b.id);if(!r)return;
-  r.cover={type:im.type,buf:im.buf};await putBook(r);
+  r.cover={type:im.type,buf:im.buf};await putBook(r);cloudPush(r);WCOVER.id=null;
   const u=coverURL.get(b.id);if(u){URL.revokeObjectURL(u);coverURL.delete(b.id)}
 }
 async function coverPicker(b){
@@ -3023,6 +3023,84 @@ function sealsHTML(){
   return`<div class="glabel">Seals <span style="font-style:normal;font-family:var(--ui);font-size:13px">${n} of ${SEALS.length}</span></div><div class="seals">${SEALS.map(([id,name,how,,sym])=>`<div class="sl ${S.seals[id]?'on':''}">${sealSVG(sym,!!S.seals[id])}<b>${esc(name)}</b><span>${S.seals[id]?new Date(S.seals[id]).toLocaleDateString(undefined,{month:'short',day:'numeric',year:'numeric'}):esc(how)}</span></div>`).join('')}</div>`;
 }
 
+
+/* ================= Apple: widgets, Live Activity, iCloud ================= */
+function clothOf(r){const h=hash(r.title+(r.author||'')),pal=r.kind==='sample'?PAL[0]:PAL[h%PAL.length];return[pal[0],pal[1]]}
+const WCOVER={id:null,jpg:null,busy:false};
+function widgetCover(r){
+  if(!r.cover)return null;
+  if(WCOVER.id===r.id)return WCOVER.sent?null:WCOVER.jpg;
+  if(!WCOVER.busy){WCOVER.busy=true;const im=new Image();
+    im.onload=()=>{try{const w=300,h=Math.round(w*im.naturalHeight/im.naturalWidth),c=document.createElement('canvas');c.width=w;c.height=h;c.getContext('2d').drawImage(im,0,0,w,h);
+      WCOVER.id=r.id;WCOVER.jpg=c.toDataURL('image/jpeg',.82).split(',')[1];WCOVER.sent=false}catch(_){}WCOVER.busy=false;sendState()};
+    im.onerror=()=>{WCOVER.busy=false};im.src=coverSrc(r)}
+  return null;
+}
+let sessT=0,sessCh=-1,sessListen=null;
+function sendSession(on,force){
+  if(!NATIVE)return;
+  if(!on||!S.set.liveActivity||!S.book){native({type:'session',on:false});sessCh=-1;return}
+  const now=Date.now(),lis=!!(TTS.on&&TTS.playing);if(!force&&S.ch===sessCh&&lis===sessListen&&now-sessT<20000)return;sessT=now;sessCh=S.ch;sessListen=lis;
+  native({type:'session',on:true,title:S.book.title,author:S.book.author||'',chapter:S.book.chapters[S.ch]?.head||'',pct:bookPct(),
+    listening:!!(TTS.on&&TTS.playing),today:Math.floor(daySec(dayKey())/60),goal:S.set.goal,cloth:clothOf(S.rec)[0]});
+}
+
+const SYNC={'dr.progress':'progress','dr.meta':'meta','dr.hl':'hl','dr.bm':'bm','dr.ink':'ink','dr.stats':'stats','dr.seals':'seals','dr.shelves':'shelves','dr.del':'del'};
+S.del=LS.get('dr.del',{});
+const tomb=id=>{S.del[id]=Date.now();LS.set('dr.del',S.del)};
+const syncT={};
+const lsSet0=LS.set.bind(LS);
+const syncOn=()=>NATIVE&&S.set.icloud!==false;
+LS.set=(k,v)=>{lsSet0(k,v);if(syncOn()&&SYNC[k]){clearTimeout(syncT[k]);syncT[k]=setTimeout(()=>native({type:'syncPut',key:k,value:JSON.stringify(S[SYNC[k]]??LS.get(k,null))}),2500)}};
+const byId=(a,b)=>{const m=new Map();(b||[]).forEach(x=>x&&m.set(x.id,x));(a||[]).forEach(x=>x&&m.set(x.id,x));return[...m.values()].filter(x=>!S.del[x.id])};
+function mergeSync(k,L,R){
+  if(R==null)return L;if(L==null)return R;
+  switch(k){
+    case 'dr.progress':{const o={...L};for(const [id,r] of Object.entries(R)){const l=o[id];if(!l||(r.t||0)>(l.t||0))o[id]={...r,sec:Math.max(r.sec||0,l?.sec||0)};else if((r.sec||0)>(l.sec||0))o[id]={...l,sec:r.sec}}return o}
+    case 'dr.meta':{const o={...L};for(const [id,r] of Object.entries(R)){const l=o[id]||{};const m={...r,...l};m.finished=!!(l.finished||r.finished);
+      const fa=[l.finishedAt,r.finishedAt].filter(Boolean),sa=[l.startedAt,r.startedAt].filter(Boolean);if(fa.length)m.finishedAt=Math.min(...fa);if(sa.length)m.startedAt=Math.min(...sa);o[id]=m}return o}
+    case 'dr.hl':case 'dr.bm':case 'dr.ink':{const o={...L};for(const [id,r] of Object.entries(R))o[id]=byId(o[id],r);for(const id in o)o[id]=byId(o[id],[]);return o}
+    case 'dr.stats':{const o={...L,days:{...(L.days||{})}};for(const [d,r] of Object.entries(R.days||{})){const l=o.days[d]||{};o.days[d]={sec:Math.max(l.sec||0,r.sec||0),pages:Math.max(l.pages||0,r.pages||0)}}if(R.owl)o.owl=1;if(R.lark)o.lark=1;return o}
+    case 'dr.seals':{const o={...R,...L};for(const id in R)o[id]=Math.min(L[id]||Infinity,R[id]);return o}
+    case 'dr.del':return{...R,...L};
+    case 'dr.shelves':{const m=new Map((L||[]).map(x=>[x.id,{...x,ids:[...x.ids]}]));for(const r of R||[]){const l=m.get(r.id);if(!l)m.set(r.id,{...r,ids:[...r.ids]});else l.ids=[...new Set([...l.ids,...r.ids])]}return[...m.values()]}
+  }
+  return L;
+}
+window.duoSyncIn=map=>{
+  if(!syncOn())return;
+  let hlHere=false;const order=Object.keys(map).sort((a,b)=>(b==='dr.del')-(a==='dr.del'));
+  for(const k of order){
+    const prop=SYNC[k];if(!prop)continue;let R;try{R=JSON.parse(map[k])}catch(_){continue}
+    const before=JSON.stringify(S[prop]);const merged=mergeSync(k,S[prop],R);const after=JSON.stringify(merged);
+    if(after!==before){S[prop]=merged;lsSet0(k,merged);if(k==='dr.hl'&&S.rec&&JSON.stringify((JSON.parse(before)||{})[S.rec.id])!==JSON.stringify(merged[S.rec.id]))hlHere=true}
+    if(after!==map[k]){clearTimeout(syncT[k]);syncT[k]=setTimeout(()=>native({type:'syncPut',key:k,value:JSON.stringify(S[prop])}),2500)}
+  }
+  if(!$('#library').hidden)renderLibrary();
+  else if(S.book){if(hlHere&&!TURN&&!drag)renderChapter(S.ch,{off:S.off});else{update();redrawInk();renderMarginNotes()}}
+};
+const CLOUDMETA={};let cloudAdded=0,cloudAddT=0,cloudListT=0;
+function cloudPush(r){
+  if(!syncOn()||!r||r.kind==='sample'||!r.data)return;
+  native({type:'cloudSaveBook',id:r.id,meta:JSON.stringify({id:r.id,kind:r.kind,src:r.src||'',title:r.title,author:r.author||'',added:r.added||Date.now(),coverType:r.cover?r.cover.type:''}),
+    b64:b64(r.data),cover:r.cover?b64(r.cover.buf):null});
+}
+function cloudBooksSoon(){if(!syncOn())return;clearTimeout(cloudListT);cloudListT=setTimeout(()=>native({type:'cloudList'}),3500)}
+window.duoCloudList=async list=>{
+  if(!list||!syncOn())return;
+  const recs=await allBooks(),have=new Set(recs.map(r=>r.id)),inCloud=new Set(list.map(x=>x.id));
+  for(const r of recs)if(!inCloud.has(r.id))cloudPush(r);
+  for(const x of list)if(!have.has(x.id)&&x.ready&&!S.del[x.id]){CLOUDMETA[x.id]=x.meta;native({type:'cloudGet',id:x.id})}
+};
+window.duoCloudBook=async(id,data,cover)=>{
+  const m=CLOUDMETA[id];if(!data||!m)return;
+  const r={id,kind:m.kind,title:m.title,author:m.author||'',added:m.added||Date.now(),data:unb64(data)};if(m.src)r.src=m.src;
+  if(cover)r.cover={type:m.coverType||'image/jpeg',buf:unb64(cover)};
+  await putBook(r);cloudAdded++;clearTimeout(cloudAddT);
+  cloudAddT=setTimeout(()=>{const n=cloudAdded;cloudAdded=0;loadLibrary();toast(n===1?`“${m.title}” arrived from iCloud`:`${n} books arrived from iCloud`)},900);
+};
+if(NATIVE)setTimeout(()=>{if(syncOn())native({type:'syncPull'})},1500);
+
 /* ---------- settings ---------- */
 $('#setBtn').onclick=()=>{refreshVoices();renderSettings();openSheet('#setSheet')};
 function seg(key,opts){return`<div class="seg" data-key="${key}">${opts.map(([v,l])=>`<button data-v="${v}" class="${String(S.set[key])===String(v)?'on':''}">${l}</button>`).join('')}</div>`}
@@ -3066,6 +3144,12 @@ function renderSettings(){
     <label class="row static"><span>Daily streak reminder</span><input type="checkbox" class="tog" id="remindTog" ${st.remind?'checked':''}></label>
     ${st.remind?`<div class="row static"><span>Remind me at</span><input type="time" id="remindTime" value="${st.remindTime}"></div>`:''}
   </div>
+  <div class="sec native-only">iCloud &amp; Lock Screen</div>
+  <div class="group native-only">
+    <label class="row static"><span>Sync with iCloud</span><input type="checkbox" class="tog" data-tog="icloud" ${st.icloud!==false?'checked':''}></label>
+    <label class="row static"><span>Show reading on Lock Screen</span><input type="checkbox" class="tog" data-tog="liveActivity" ${st.liveActivity?'checked':''}></label>
+  </div>
+  <p class="muted native-only" style="font-size:13px;margin:-14px 6px 24px">iCloud keeps books, notes, highlights, and progress the same on your Duo, iPad, and Mac.</p>
   <div class="sec native-only">App Icon</div>
   <div class="group native-only"><div class="iconpick">${[['','Main'],['AppIcon-Midnight','Midnight'],['AppIcon-Ember','Ember'],['AppIcon-Paper','Paper']].map(([id,n])=>`<button class="${(st.appIcon||'')===id?'on':''}" data-icon="${id}"><img src="icon-alt-${n}.png" alt="">${n}</button>`).join('')}</div></div>
   <div class="sec">Atmosphere</div>
@@ -3091,7 +3175,7 @@ function renderSettings(){
   let fsT;$('#fs').addEventListener('input',e=>{st.size=+e.target.value;st._sizeSet=1;$('#fsOut').textContent=st.size;$('#pv').style.fontSize=Math.min(st.size,24)+'px';clearTimeout(fsT);fsT=setTimeout(()=>commit(),220)});
   let lhT;$('#lh').addEventListener('input',e=>{st.lh=+e.target.value;$('#pv').style.lineHeight=st.lh;clearTimeout(lhT);lhT=setTimeout(()=>commit(),220)});
   B.querySelectorAll('.seg[data-key]').forEach(sg=>sg.querySelectorAll('button').forEach(b=>b.onclick=()=>{const k=sg.dataset.key;st[k]=(k==='margin'||k==='autoHide')?+b.dataset.v:k==='justify'?(b.dataset.v==='auto'?'auto':b.dataset.v==='true'):b.dataset.v;commit(!['turn','bedtime','autoHide','pageNums'].includes(k));if(k==='pageNums'&&S.book)update();if(k==='bedtime')applyBed();const y=B.scrollTop;renderSettings();B.scrollTop=y}));
-  B.querySelectorAll('[data-tog]').forEach(t=>t.onchange=()=>{st[t.dataset.tog]=t.checked;commit(!['foldCover','pencil','haptics','pageSound','clock'].includes(t.dataset.tog));if(t.dataset.tog==='clock')renderClock()});
+  B.querySelectorAll('[data-tog]').forEach(t=>t.onchange=()=>{st[t.dataset.tog]=t.checked;commit(!['foldCover','pencil','haptics','pageSound','clock','icloud','liveActivity'].includes(t.dataset.tog));if(t.dataset.tog==='clock')renderClock();if(t.dataset.tog==='liveActivity')sendSession(t.checked,true);if(t.dataset.tog==='icloud'&&t.checked){native({type:'syncPull'});cloudBooksSoon()}});
   if($('#hingeAdj')){let hT;$('#hingeAdj').addEventListener('input',e=>{st.hingeAdj=+e.target.value;LS.set('dr.settings',st);clearTimeout(hT);hT=setTimeout(()=>relayout(true),60)});
     $('#hingeReset').onclick=()=>{st.hingeAdj=0;LS.set('dr.settings',st);relayout(true);renderSettings()}}
   const sendRemind=()=>{const [h,m]=(st.remindTime||'19:30').split(':').map(Number);native({type:'reminders',on:!!st.remind,hour:h||19,minute:m||0})};
@@ -3135,8 +3219,9 @@ function sendState(){
   if(!NATIVE)return;clearTimeout(stT);stT=setTimeout(()=>{
     const last=S.books.find(b=>b.id===S.last),p=last?prog(last.id):null;
     native({type:'state',day:dayKey(),today:Math.floor(daySec(dayKey())/60),goal:S.set.goal,streak:streak(),
-      current:last?{id:last.id,title:last.title,author:last.author||'',pct:p.pct||0}:null,
+      current:last?{id:last.id,title:last.title,author:last.author||'',pct:p.pct||0,left:Math.round((p.left||0)/60),hasCover:!!last.cover&&WCOVER.id===last.id,cloth:clothOf(last)[0],foil:clothOf(last)[1],coverJpg:widgetCover(last)}:null,
       books:S.books.filter(b=>b.kind!=='sample').map(b=>({id:b.id,title:b.title,author:b.author||''}))});
+    if(WCOVER.jpg&&last&&WCOVER.id===last.id)WCOVER.sent=true;
   },600);
 }
 window.duoToast=m=>toast(m);
@@ -3153,6 +3238,7 @@ const TTS={on:false,playing:false,ch:0,rate:LS.get('dr.ttsRate',1),utt:null,gen:
 const RATES=[0.8,1,1.25,1.5,1.75];
 const ICON_PLAY='<svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>',ICON_PAUSE='<svg viewBox="0 0 24 24"><path d="M7 5h4v14H7zM13 5h4v14h-4z"/></svg>';
 function renderTTS(){
+  if(S.book)setTimeout(()=>sendSession(true),0);
   $('#ttsBar').hidden=!TTS.on;$('#ttsBtn').classList.toggle('on',TTS.on);
   if(!TTS.on)return;
   $('#ttsPP').innerHTML=TTS.playing?ICON_PAUSE:ICON_PLAY;$('#ttsPP').setAttribute('aria-label',TTS.playing?'Pause':'Play');

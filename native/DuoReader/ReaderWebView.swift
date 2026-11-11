@@ -135,6 +135,23 @@ final class WebHostController: UIViewController, WKNavigationDelegate, WKUIDeleg
             } else {
                 shareFile(name: body["name"] as? String ?? "Duo Reader Backup.json", text: body["text"] as? String ?? "")
             }
+        case "session":
+            LiveReading.shared.handle(body)
+        case "syncPut":
+            CloudSync.shared.put(key: body["key"] as? String ?? "", value: body["value"] as? String ?? "")
+        case "syncPull":
+            CloudSync.shared.pullAll()
+        case "cloudSaveBook":
+            if let id = body["id"] as? String, let b64 = body["b64"] as? String, let data = Data(base64Encoded: b64) {
+                let cover = (body["cover"] as? String).flatMap { Data(base64Encoded: $0) }
+                CloudSync.shared.saveBook(id: id, meta: body["meta"] as? String ?? "{}", data: data, cover: cover)
+            }
+        case "cloudDeleteBook":
+            CloudSync.shared.deleteBook(id: body["id"] as? String ?? "")
+        case "cloudList":
+            CloudSync.shared.listBooks()
+        case "cloudGet":
+            CloudSync.shared.getBook(id: body["id"] as? String ?? "")
         case "fetch":
             NativeBridge.shared.fetch(id: body["id"] as? String ?? "", url: body["url"] as? String ?? "", mode: body["as"] as? String ?? "text")
         case "speechPause":

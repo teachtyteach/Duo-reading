@@ -3,6 +3,7 @@ import UIKit
 import CoreSpotlight
 import UniformTypeIdentifiers
 import UserNotifications
+import WidgetKit
 
 /// Passes events between the native app and the web reader.
 final class NativeBridge {
@@ -85,7 +86,39 @@ final class NativeBridge {
         if let books = body["books"] as? [[String: Any]] {
             indexBooks(books)
         }
+        updateWidgets(body)
         Reminders.shared.refresh()
+    }
+
+    private var lastWidget = ""
+
+    /// Saves what the Home Screen and Lock Screen widgets show, then asks them to redraw.
+    private func updateWidgets(_ body: [String: Any]) {
+        let current = body["current"] as? [String: Any] ?? [:]
+        let id = current["id"] as? String ?? ""
+        if let b64 = current["coverJpg"] as? String, let data = Data(base64Encoded: b64), let url = DuoShared.coverURL {
+            try? data.write(to: url, options: .atomic)
+        }
+        let snap = ReadingSnapshot(
+            bookID: id,
+            title: current["title"] as? String ?? "Open a book",
+            author: current["author"] as? String ?? "",
+            pct: (current["pct"] as? NSNumber)?.doubleValue ?? 0,
+            minutesLeft: (current["left"] as? NSNumber)?.intValue ?? 0,
+            todayMinutes: (body["today"] as? NSNumber)?.intValue ?? 0,
+            goal: (body["goal"] as? NSNumber)?.intValue ?? 15,
+            streak: (body["streak"] as? NSNumber)?.intValue ?? 0,
+            clothHex: current["cloth"] as? String ?? "#1c2a44",
+            foilHex: current["foil"] as? String ?? "#d6b06b",
+            hasCover: (current["hasCover"] as? Bool) ?? false,
+            updated: Date()
+        )
+        let signature = "\(snap.bookID)|\(snap.title)|\(Int(snap.pct * 100))|\(snap.todayMinutes)|\(snap.goal)|\(snap.streak)|\(snap.hasCover)"
+        snap.save()
+        if signature != lastWidget {
+            lastWidget = signature
+            WidgetCenter.shared.reloadAllTimelines()
+        }
     }
 
     private var lastIndexed = ""

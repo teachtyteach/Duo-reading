@@ -130,7 +130,13 @@ final class WebHostController: UIViewController, WKNavigationDelegate, WKUIDeleg
         case "personalVoice":
             Speaker.shared.requestPersonalVoice()
         case "share":
-            shareFile(name: body["name"] as? String ?? "Duo Reader Backup.json", text: body["text"] as? String ?? "")
+            if let b64 = body["b64"] as? String, let data = Data(base64Encoded: b64) {
+                shareData(name: body["name"] as? String ?? "Duo Reader.png", data: data)
+            } else {
+                shareFile(name: body["name"] as? String ?? "Duo Reader Backup.json", text: body["text"] as? String ?? "")
+            }
+        case "fetch":
+            NativeBridge.shared.fetch(id: body["id"] as? String ?? "", url: body["url"] as? String ?? "", mode: body["as"] as? String ?? "text")
         case "speechPause":
             Speaker.shared.pause()
         case "speechResume":
@@ -160,10 +166,14 @@ final class WebHostController: UIViewController, WKNavigationDelegate, WKUIDeleg
     }
 
     private func shareFile(name: String, text: String) {
+        shareData(name: name, data: Data(text.utf8))
+    }
+
+    private func shareData(name: String, data: Data) {
         let safeName = name.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(safeName)
         do {
-            try Data(text.utf8).write(to: url, options: .atomic)
+            try data.write(to: url, options: .atomic)
         } catch {
             NativeBridge.shared.send("window.duoToast && window.duoToast('The backup couldn’t be saved.')")
             return

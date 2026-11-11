@@ -115,6 +115,28 @@ final class NativeBridge {
         let id = identifier.replacingOccurrences(of: "book:", with: "")
         send("window.duoOpenBook && window.duoOpenBook(\(NativeBridge.js(id)))")
     }
+
+    /// Downloads for the web app (book covers), without the browser's cross-site limits.
+    func fetch(id: String, url: String, mode: String) {
+        guard let target = URL(string: url), ["https", "http"].contains(target.scheme?.lowercased() ?? "") else {
+            send("window.duoFetched && window.duoFetched(\(NativeBridge.js(id)), false, 'bad url')")
+            return
+        }
+        var request = URLRequest(url: target, timeoutInterval: 15)
+        request.setValue("DuoReader/1.0 (personal reading app)", forHTTPHeaderField: "User-Agent")
+        URLSession.shared.dataTask(with: request) { data, response, error in
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let type = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type") ?? ""
+            DispatchQueue.main.async {
+                guard let data = data, error == nil, (200..<300).contains(status) else {
+                    self.send("window.duoFetched && window.duoFetched(\(NativeBridge.js(id)), false, 'http \(status)')")
+                    return
+                }
+                let payload = mode == "blob" ? data.base64EncodedString() : (String(data: data, encoding: .utf8) ?? "")
+                self.send("window.duoFetched && window.duoFetched(\(NativeBridge.js(id)), true, \(NativeBridge.js(payload)), \(NativeBridge.js(type)))")
+            }
+        }.resume()
+    }
 }
 
 /// Daily streak reminders.

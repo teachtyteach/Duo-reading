@@ -1,0 +1,283 @@
+import SwiftUI
+import PDFKit
+
+/// An open book: what's on screen, the settings, and everything the controls need.
+@MainActor
+final class ReaderSession: ObservableObject {
+    let store: LibraryStore
+    let content: BookContent
+    @Published var book: BookRecord
+    @Published var style: ReaderStyle {
+        didSet {
+            guard style != oldValue else { return }
+            style.save()
+            pages?.restyle(layoutChanged: style.layoutKey != oldValue.layoutKey)
+        }
+    }
+    @Published var showControls = true
+    @Published var isBookmarked = false
+    /// Whole-book page numbers once every chapter has been counted.
+    @Published var chapterPageCounts: [Int?] = []
+    @Published var leftPageNumber: Int?
+    @Published var visibleChapter = 0
+
+    weak var pages: BookPagesController?
+    var highlightColor: HighlightColor = .gold
+    let pdfOutline: [(title: String, page: Int)]
+
+    private var lastTurn = Date()
+    private var countGeneration = 0
+
+    init(book: BookRecord, store: LibraryStore) throws {
+        let loaded = try store.loadContent(book)
+        var outline: [(title: String, page: Int)] = []
+        if case .pdf(let doc) = loaded, let root = doc.outlineRoot {
+            for i in 0..<root.numberOfChildren {
+                guard let item = root.child(at: i), let page = item.destination?.page else { continue }
+                outline.append((title: item.label ?? "Section \(i + 1)", page: doc.index(for: page)))
+            }
+        }
+        var opened = book
+        opened.lastOpened = Date()
+        self.book = opened
+        self.store = store
+        self.content = loaded
+        self.style = ReaderStyle.load()
+        self.pdfOutline = outline
+        self.visibleChapter = book.position.chapter
+        store.select(book.id)
+        store.update(opened)
+    }
+
+    var isPDF: Bool { if case .pdf = content { return true }; return false }
+
+    var chapters: [ChapterContent] {
+        if case .chapters(let c) = content { return c }
+        return []
+    }
+
+    var chapterCount: Int {
+        switch content {
+        case .chapters(let c): return c.count
+        case .pdf: return 1
+        }
+    }
+
+    var accent: UIColor { style.theme.accent(for: book.clothHex) }
+
+    var totalPages: Int? {
+        guard !chapterPageCounts.isEmpty, chapterPageCounts.allSatisfy({ $0 != nil }) else { return nil }
+        return chapterPageCounts.reduce(0) { $0 + ($1 ?? 0) }
+    }
+
+    /// Whole-book page number for a page in a chapter, when known.
+    func pageNumber(chapter: Int, page: Int) -> Int? {
+        guard chapter < chapterPageCounts.count else { return nil }
+        var sum = 0
+        for c in 0..<chapter {
+            guard let n = chapterPageCounts[c] else { return nil }
+            sum += n
+        }
+        return sum + page + 1
+    }
+
+    var chapterLabel: String {
+        if isPDF {
+            let page = book.position.offset
+            return pdfOutline.last(where: { $0.page <= page })?.title ?? book.title
+        }
+        let c = visibleChapter
+        guard chapters.indices.contains(c) else { return book.title }
+        let ch = chapters[c]
+        let title = Roman.isNumeralLike(ch.title) ? "" : ch.title
+        if ch.numeral.isEmpty { return title.isEmpty ? "Chapter \(c + 1)" : title }
+        return title.isEmpty ? "Chapter \(ch.numeral)" : "\(ch.numeral) · \(title)"
+    }
+
+    var pageLabel: String {
+        if isPDF, case .pdf(let doc) = content {
+            return "\(book.position.offset + 1) of \(doc.pageCount)"
+        }
+        if let left = leftPageNumber, let total = totalPages {
+            return pages?.spread == true ? "\(left)–\(min(total, left + 1)) of \(total)" : "\(left) of \(total)"
+        }
+        return "\(Int((book.progress * 100).rounded()))%"
+    }
+
+    // MARK: - Landing on a page
+
+    func didLand(chapter: Int, page: Int, startOffset: Int, endOffset: Int) {
+        let now = Date()
+        ReadingClock.add(seconds: min(180, now.timeIntervalSince(lastTurn)))
+        lastTurn = now
+
+        visibleChapter = chapter
+        book.position = ReadingPosition(chapter: chapter, offset: startOffset)
+        book.progress = progress(for: book.position)
+        if book.progress > 0.985 { book.finished = true }
+        book.lastOpened = now
+        leftPageNumber = pageNumber(chapter: chapter, page: page)
+        book.pageNumber = leftPageNumber
+        isBookmarked = book.bookmarks.contains { b in
+            b.position.chapter == chapter && b.position.offset >= startOffset && b.position.offset < max(endOffset, startOffset + 1)
+        }
+        store.update(book)
+    }
+
+    func progress(for p: ReadingPosition) -> Double {
+        if case .pdf(let doc) = content {
+            return doc.pageCount > 1 ? Double(p.offset) / Double(doc.pageCount - 1) : 0
+        }
+        let weights = book.chapterWeights
+        guard !weights.isEmpty else { return 0 }
+        let before = weights.prefix(min(p.chapter, weights.count)).reduce(0, +)
+        let here = p.chapter < weights.count ? min(p.offset, weights[p.chapter]) : 0
+        return min(1, Double(before + here) / Double(book.totalCharacters))
+    }
+
+    /// The reading position at a fraction of the way through the book.
+    func position(at fraction: Double) -> (chapter: Int, page: Int?, offset: Int) {
+        let f = min(1, max(0, fraction))
+        if case .pdf(let doc) = content {
+            let page = Int((f * Double(max(0, doc.pageCount - 1))).rounded())
+            return (0, page, page)
+        }
+        if let total = totalPages {
+            var target = Int(f * Double(max(0, total - 1)))
+            for (c, n) in chapterPageCounts.enumerated() {
+                let count = n ?? 0
+                if target < count { return (c, target, 0) }
+                target -= count
+            }
+        }
+        var target = Int(f * Double(book.totalCharacters))
+        for (c, w) in book.chapterWeights.enumerated() {
+            if target < w { return (c, nil, target) }
+            target -= w
+        }
+        return (max(0, chapterCount - 1), nil, 0)
+    }
+
+    // MARK: - Bookmarks and highlights
+
+    func toggleBookmark() {
+        guard let visible = pages?.visibleRange() else { return }
+        if isBookmarked {
+            book.bookmarks.removeAll { b in
+                b.position.chapter == visible.chapter && b.position.offset >= visible.start && b.position.offset < max(visible.end, visible.start + 1)
+            }
+            isBookmarked = false
+        } else {
+            book.bookmarks.append(Bookmark(position: ReadingPosition(chapter: visible.chapter, offset: visible.start),
+                                           snippet: snippet(chapter: visible.chapter, offset: visible.start)))
+            isBookmarked = true
+        }
+        store.update(book)
+        pages?.refreshDecorations()
+        UIImpactFeedbackGenerator(style: .soft).impactOccurred()
+    }
+
+    func snippet(chapter: Int, offset: Int) -> String {
+        if isPDF { return "Page \(offset + 1)" }
+        guard let text = pages?.plainText(chapter: chapter) as NSString? else { return "" }
+        let start = min(max(0, offset), text.length)
+        let length = min(140, text.length - start)
+        return text.substring(with: NSRange(location: start, length: length))
+            .replacingOccurrences(of: "\u{200B}", with: "")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func addHighlight(chapter: Int, range: NSRange, text: String, color: HighlightColor) {
+        // Merge with any highlight it overlaps.
+        var merged = range
+        book.highlights.removeAll { h in
+            guard h.chapter == chapter, NSIntersectionRange(h.range, range).length > 0 || NSMaxRange(h.range) == range.location || NSMaxRange(range) == h.location else { return false }
+            merged = NSUnionRange(merged, h.range)
+            return true
+        }
+        let fullText = (pages?.plainText(chapter: chapter) as NSString?)?.substring(with: merged) ?? text
+        book.highlights.append(Highlight(chapter: chapter, location: merged.location, length: merged.length,
+                                         text: fullText.trimmingCharacters(in: .whitespacesAndNewlines), color: color))
+        highlightColor = color
+        store.update(book)
+        pages?.reapplyHighlights(chapter: chapter)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    func removeHighlights(chapter: Int, touching range: NSRange) {
+        book.highlights.removeAll { $0.chapter == chapter && NSIntersectionRange($0.range, NSRange(location: range.location, length: max(1, range.length))).length > 0 }
+        store.update(book)
+        pages?.reapplyHighlights(chapter: chapter)
+    }
+
+    func highlights(in chapter: Int) -> [Highlight] {
+        book.highlights.filter { $0.chapter == chapter }
+    }
+
+    // MARK: - Moving around
+
+    func go(to position: ReadingPosition) {
+        pages?.jump(chapter: position.chapter, page: nil, offset: position.offset)
+    }
+
+    func scrub(to fraction: Double) {
+        let p = position(at: fraction)
+        pages?.jump(chapter: p.chapter, page: p.page, offset: p.offset)
+    }
+
+    /// The app went to the background: count the time and save, but keep the book open.
+    func pause() {
+        ReadingClock.add(seconds: min(180, Date().timeIntervalSince(lastTurn)))
+        lastTurn = Date()
+        store.update(book)
+        store.saveNow()
+    }
+
+    func close() {
+        ReadingClock.add(seconds: min(180, Date().timeIntervalSince(lastTurn)))
+        countGeneration += 1
+        store.update(book)
+        store.saveNow()
+    }
+
+    // MARK: - Counting pages in the background
+
+    func countAllPages(geometry: PageGeometry, spread: Bool) {
+        countGeneration += 1
+        let generation = countGeneration
+        let key = "\(style.layoutKey)|\(Int(geometry.page.width))x\(Int(geometry.page.height))|\(spread)"
+        if isPDF, case .pdf(let doc) = content {
+            chapterPageCounts = [spread && doc.pageCount % 2 == 1 ? doc.pageCount + 1 : doc.pageCount]
+            return
+        }
+        chapterPageCounts = Array(repeating: nil, count: chapterCount)
+        let chapters = self.chapters
+        let style = self.style
+        let accent = self.accent
+        let size = geometry.textSize
+        Task.detached(priority: .utility) { [weak self] in
+            let setter = Typesetter(style: style, accent: accent, textHeight: size.height)
+            for (i, ch) in chapters.enumerated() {
+                let n = ChapterLayout.countPages(text: setter.build(ch), size: size, padToEven: spread)
+                let stillCurrent = await MainActor.run { () -> Bool in
+                    guard let self, self.countGeneration == generation, i < self.chapterPageCounts.count else { return false }
+                    self.chapterPageCounts[i] = n
+                    return true
+                }
+                if !stillCurrent { return }
+            }
+            await MainActor.run {
+                guard let self, self.countGeneration == generation else { return }
+                self.book.totalPages = self.totalPages
+                self.book.pagesStyleKey = key
+                if let v = self.pages?.visibleRange() {
+                    self.leftPageNumber = self.pageNumber(chapter: v.chapter, page: v.page)
+                    self.book.pageNumber = self.leftPageNumber
+                }
+                self.store.update(self.book)
+                self.pages?.refreshDecorations()
+            }
+        }
+    }
+}

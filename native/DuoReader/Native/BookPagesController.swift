@@ -1,0 +1,606 @@
+import UIKit
+import PDFKit
+import SwiftUI
+
+/// Shows the book as real pages that curl, two at a time when the Duo is open.
+final class BookPagesController: UIViewController, UIPageViewControllerDataSource, UIPageViewControllerDelegate,
+                                 UIGestureRecognizerDelegate, UITextViewDelegate {
+    weak var session: ReaderSession?
+    let spread: Bool
+
+    private var pageVC: UIPageViewController?
+    private var geometry: PageGeometry?
+    private var layouts: [Int: ChapterLayout] = [:]
+    private var pageCache: [PageKey: PageViewController] = [:]
+    private var builtSize: CGSize = .zero
+    private var builtStyleKey = ""
+
+    struct PageKey: Hashable { let chapter: Int; let page: Int }
+
+    init(session: ReaderSession, spread: Bool) {
+        self.session = session
+        self.spread = spread
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = session?.style.theme.paper
+        let tap = UITapGestureRecognizer(target: self, action: #selector(tapped(_:)))
+        tap.delegate = self
+        tap.cancelsTouchesInView = false
+        view.addGestureRecognizer(tap)
+        session?.pages = self
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        let size = view.bounds.size
+        guard size.width > 50, size.height > 50 else { return }
+        if size != builtSize {
+            builtSize = size
+            rebuild()
+        }
+    }
+
+    // MARK: - Building
+
+    private func rebuild() {
+        guard let session else { return }
+        let keep = currentPosition() ?? (session.book.position.chapter, session.book.position.offset)
+        geometry = PageGeometry.make(container: builtSize, spread: spread, margin: session.style.margin,
+                                     safeTop: view.safeAreaInsets.top)
+        builtStyleKey = session.style.layoutKey
+        layouts = [:]
+        pageCache = [:]
+        view.backgroundColor = session.style.theme.paper
+
+        pageVC?.willMove(toParent: nil)
+        pageVC?.view.removeFromSuperview()
+        pageVC?.removeFromParent()
+
+        var options: [UIPageViewController.OptionsKey: Any] = [:]
+        options[.spineLocation] = NSNumber(value: (spread ? UIPageViewController.SpineLocation.mid : .min).rawValue)
+        let pvc = UIPageViewController(transitionStyle: .pageCurl, navigationOrientation: .horizontal, options: options)
+        pvc.isDoubleSided = spread
+        pvc.dataSource = self
+        pvc.delegate = self
+        addChild(pvc)
+        pvc.view.frame = view.bounds
+        pvc.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.insertSubview(pvc.view, at: 0)
+        pvc.didMove(toParent: self)
+        // Our own taps handle turning, so the edges and the middle behave the same everywhere.
+        for g in pvc.gestureRecognizers where g is UITapGestureRecognizer { g.isEnabled = false }
+        pageVC = pvc
+
+        show(chapter: keep.0, page: nil, offset: keep.1, direction: .forward, animated: false)
+        if let geometry { session.countAllPages(geometry: geometry, spread: spread) }
+    }
+
+    /// Settings changed. Pages only need laying out again if the text size or shape changed.
+    func restyle(layoutChanged: Bool) {
+        guard let session else { return }
+        if layoutChanged || session.style.layoutKey != builtStyleKey {
+            rebuild()
+            return
+        }
+        // Colors only: rebuild the text in place.
+        let keep = currentPosition() ?? (session.book.position.chapter, session.book.position.offset)
+        layouts = [:]
+        pageCache = [:]
+        view.backgroundColor = session.style.theme.paper
+        show(chapter: keep.0, page: nil, offset: keep.1, direction: .forward, animated: false)
+    }
+
+    func layout(_ chapter: Int) -> ChapterLayout? {
+        guard let session, let geometry, chapter >= 0, chapter < session.chapterCount, !session.isPDF else { return nil }
+        if let l = layouts[chapter] { return l }
+        let setter = Typesetter(style: session.style, accent: session.accent, textHeight: geometry.textSize.height)
+        let text = setter.build(session.chapters[chapter], highlights: session.highlights(in: chapter))
+        let l = ChapterLayout(text: text, size: geometry.textSize, padToEven: spread)
+        layouts[chapter] = l
+        // Keep memory small: drop chapters far away.
+        for key in layouts.keys where abs(key - chapter) > 2 {
+            layouts[key] = nil
+            pageCache = pageCache.filter { $0.key.chapter != key }
+        }
+        return l
+    }
+
+    private func pageCount(_ chapter: Int) -> Int {
+        guard let session else { return 0 }
+        if case .pdf(let doc) = session.content {
+            return spread && doc.pageCount % 2 == 1 ? doc.pageCount + 1 : doc.pageCount
+        }
+        return layout(chapter)?.pageCount ?? 0
+    }
+
+    func plainText(chapter: Int) -> String? {
+        layout(chapter)?.storage.string
+    }
+
+    // MARK: - Pages
+
+    private func pageController(_ key: PageKey) -> PageViewController? {
+        guard let session, let geometry else { return nil }
+        if let cached = pageCache[key] { return cached }
+        let left = spread ? key.page % 2 == 0 : false
+        let vc = PageViewController(key: key, geometry: geometry, leftPage: left, spread: spread)
+        vc.theme = session.style.theme
+        if case .pdf(let doc) = session.content {
+            vc.pdfPage = key.page < doc.pageCount ? doc.page(at: key.page) : nil
+        } else if let l = layout(key.chapter), key.page < l.realPageCount {
+            vc.container = l.containers[key.page]
+            vc.textDelegate = self
+        }
+        decorate(vc)
+        pageCache[key] = vc
+        return vc
+    }
+
+    private func decorate(_ vc: PageViewController) {
+        guard let session else { return }
+        let key = vc.key
+        vc.theme = session.style.theme
+        vc.folio = session.isPDF ? nil : session.pageNumber(chapter: key.chapter, page: key.page).map(String.init)
+        if session.isPDF {
+            vc.runningHead = nil
+        } else if key.page == 0 || (layout(key.chapter).map { key.page >= $0.realPageCount } ?? true) {
+            vc.runningHead = nil
+        } else if vc.leftPage {
+            vc.runningHead = session.book.title
+        } else {
+            vc.runningHead = session.chapters[key.chapter].title
+        }
+        vc.runningHeadItalic = vc.leftPage
+        // Ribbon on pages that hold a bookmark.
+        if session.isPDF {
+            vc.bookmarked = session.book.bookmarks.contains { $0.position.offset == key.page }
+        } else if let l = layout(key.chapter), key.page < l.realPageCount {
+            let start = l.start(of: key.page), end = l.end(of: key.page)
+            vc.bookmarked = session.book.bookmarks.contains {
+                $0.position.chapter == key.chapter && $0.position.offset >= start && $0.position.offset < max(end, start + 1)
+            }
+        } else {
+            vc.bookmarked = false
+        }
+        vc.applyDecorations()
+    }
+
+    func refreshDecorations() {
+        pageCache.values.forEach(decorate)
+    }
+
+    func reapplyHighlights(chapter: Int) {
+        guard let session, let l = layouts[chapter] else { return }
+        let storage = l.storage
+        let all = NSRange(location: 0, length: storage.length)
+        storage.beginEditing()
+        storage.removeAttribute(.backgroundColor, range: all)
+        storage.removeAttribute(.duoHighlight, range: all)
+        let setter = Typesetter(style: session.style, accent: session.accent, textHeight: geometry?.textSize.height ?? 600)
+        setter.applyHighlights(session.highlights(in: chapter), to: storage)
+        storage.endEditing()
+    }
+
+    private func key(after key: PageKey) -> PageKey? {
+        if key.page + 1 < pageCount(key.chapter) { return PageKey(chapter: key.chapter, page: key.page + 1) }
+        guard let session, key.chapter + 1 < session.chapterCount else { return nil }
+        return PageKey(chapter: key.chapter + 1, page: 0)
+    }
+
+    private func key(before key: PageKey) -> PageKey? {
+        if key.page > 0 { return PageKey(chapter: key.chapter, page: key.page - 1) }
+        guard key.chapter > 0 else { return nil }
+        let n = pageCount(key.chapter - 1)
+        return n > 0 ? PageKey(chapter: key.chapter - 1, page: n - 1) : nil
+    }
+
+    func pageViewController(_ pageViewController: UIPageViewController, viewControllerAfter viewController: UIViewController) -> UIViewController? {
+        guard let vc = viewController as? PageViewController, let next = key(after: vc.key) else { return nil }
+        return pageController(next)
+    }
+
+    func pageViewController(_ pageViewController: UIPageViewController, viewControllerBefore viewController: UIViewController) -> UIViewController? {
+        guard let vc = viewController as? PageViewController, let prev = key(before: vc.key) else { return nil }
+        return pageController(prev)
+    }
+
+    func pageViewController(_ pageViewController: UIPageViewController, willTransitionTo pendingViewControllers: [UIViewController]) {
+        clearSelection()
+        UISelectionFeedbackGenerator().selectionChanged()
+    }
+
+    func pageViewController(_ pageViewController: UIPageViewController, didFinishAnimating finished: Bool,
+                            previousViewControllers: [UIViewController], transitionCompleted completed: Bool) {
+        if completed { landed() }
+    }
+
+    // MARK: - Moving
+
+    /// Shows the spread (or page) that holds a chapter position.
+    private func show(chapter: Int, page: Int?, offset: Int, direction: UIPageViewController.NavigationDirection, animated: Bool) {
+        guard let pageVC, let session else { return }
+        let c = min(max(0, chapter), max(0, session.chapterCount - 1))
+        var p: Int
+        if let page {
+            p = page
+        } else if session.isPDF {
+            p = offset
+        } else {
+            p = layout(c)?.page(containing: offset) ?? 0
+        }
+        p = min(max(0, p), max(0, pageCount(c) - 1))
+        if spread { p -= p % 2 }
+        guard let first = pageController(PageKey(chapter: c, page: p)) else { return }
+        var vcs: [UIViewController] = [first]
+        if spread {
+            guard let second = key(after: first.key).flatMap({ pageController($0) }) else { return }
+            vcs.append(second)
+        }
+        pageVC.setViewControllers(vcs, direction: direction, animated: animated) { [weak self] _ in
+            if animated { self?.landed() }
+        }
+        if !animated { landed() }
+    }
+
+    func jump(chapter: Int, page: Int?, offset: Int) {
+        let current = currentPosition()
+        let forward = current.map { chapter > $0.0 || (chapter == $0.0 && offset >= $0.1) } ?? true
+        show(chapter: chapter, page: page, offset: offset, direction: forward ? .forward : .reverse, animated: false)
+    }
+
+    func turn(forward: Bool) {
+        guard let pageVC, let visible = pageVC.viewControllers as? [PageViewController], !visible.isEmpty else { return }
+        clearSelection()
+        var keys: [PageKey] = []
+        if forward {
+            guard let a = key(after: visible.last!.key) else { return bump() }
+            keys = [a]
+            if spread {
+                guard let b = key(after: a) else { return bump() }
+                keys.append(b)
+            }
+        } else {
+            guard let a = key(before: visible.first!.key) else { return bump() }
+            keys = [a]
+            if spread {
+                guard let b = key(before: a) else { return bump() }
+                keys = [b, a]
+            }
+        }
+        let vcs = keys.compactMap { pageController($0) }
+        guard vcs.count == keys.count else { return }
+        UISelectionFeedbackGenerator().selectionChanged()
+        pageVC.setViewControllers(vcs, direction: forward ? .forward : .reverse, animated: true) { [weak self] _ in
+            self?.landed()
+        }
+    }
+
+    /// At the first or last page: a small nudge instead of a turn.
+    private func bump() {
+        UINotificationFeedbackGenerator().notificationOccurred(.warning)
+    }
+
+    private func landed() {
+        guard let session, let visible = pageVC?.viewControllers as? [PageViewController], let first = visible.first else { return }
+        let key = first.key
+        var start = 0, end = 0
+        if session.isPDF {
+            start = key.page
+            end = key.page + visible.count
+        } else if let l = layout(key.chapter) {
+            start = l.start(of: key.page)
+            end = l.end(of: (visible.last?.key.page) ?? key.page)
+        }
+        session.didLand(chapter: key.chapter, page: key.page, startOffset: start, endOffset: end)
+        // Get the next chapter ready before it's needed.
+        if !session.isPDF, let l = layouts[key.chapter], key.page + 4 >= l.pageCount {
+            DispatchQueue.main.async { [weak self] in _ = self?.layout(key.chapter + 1) }
+        }
+    }
+
+    func currentPosition() -> (Int, Int)? {
+        guard let first = (pageVC?.viewControllers as? [PageViewController])?.first, let session else { return nil }
+        if session.isPDF { return (0, first.key.page) }
+        guard let l = layouts[first.key.chapter] else { return nil }
+        return (first.key.chapter, l.start(of: first.key.page))
+    }
+
+    func visibleRange() -> (chapter: Int, page: Int, start: Int, end: Int)? {
+        guard let session, let visible = pageVC?.viewControllers as? [PageViewController], let first = visible.first else { return nil }
+        if session.isPDF { return (0, first.key.page, first.key.page, first.key.page + visible.count) }
+        guard let l = layout(first.key.chapter) else { return nil }
+        return (first.key.chapter, first.key.page, l.start(of: first.key.page), l.end(of: visible.last!.key.page))
+    }
+
+    // MARK: - Taps
+
+    @objc private func tapped(_ g: UITapGestureRecognizer) {
+        guard let session else { return }
+        if clearSelection() { return }
+        let x = g.location(in: view).x / max(1, view.bounds.width)
+        if x < 0.2 {
+            turn(forward: false)
+        } else if x > 0.8 {
+            turn(forward: true)
+        } else {
+            withAnimation(.easeInOut(duration: 0.22)) { session.showControls.toggle() }
+        }
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        true
+    }
+
+    /// Clears any selected text. Returns true if something was selected.
+    @discardableResult
+    private func clearSelection() -> Bool {
+        var had = false
+        for vc in pageCache.values {
+            if let tv = vc.textView, tv.selectedRange.length > 0 {
+                tv.selectedRange = NSRange(location: tv.selectedRange.location, length: 0)
+                had = true
+            }
+        }
+        setCurlEnabled(true)
+        return had
+    }
+
+    private func setCurlEnabled(_ on: Bool) {
+        pageVC?.gestureRecognizers.forEach { if $0 is UIPanGestureRecognizer { $0.isEnabled = on } }
+    }
+
+    // MARK: - Selecting text
+
+    func textViewDidChangeSelection(_ textView: UITextView) {
+        // While text is selected, dragging moves the selection instead of turning the page.
+        setCurlEnabled(textView.selectedRange.length == 0)
+    }
+
+    func textView(_ textView: UITextView, editMenuForTextIn range: NSRange, suggestedActions: [UIMenuElement]) -> UIMenu? {
+        guard let session, let page = textView as? PageTextView else { return nil }
+        let chapter = page.chapter
+        let text = (textView.textStorage.string as NSString).substring(with: range)
+        let touching = session.highlights(in: chapter).contains { NSIntersectionRange($0.range, range).length > 0 }
+
+        var items: [UIMenuElement] = []
+        if touching {
+            items.append(UIAction(title: "Remove Highlight", image: UIImage(systemName: "eraser")) { [weak self, weak textView] _ in
+                session.removeHighlights(chapter: chapter, touching: range)
+                textView?.selectedRange = NSRange(location: range.location, length: 0)
+                self?.setCurlEnabled(true)
+            })
+        }
+        let colors = HighlightColor.allCases.map { color in
+            UIAction(title: color.name, image: Self.swatch(color)) { [weak self, weak textView] _ in
+                session.addHighlight(chapter: chapter, range: range, text: text, color: color)
+                textView?.selectedRange = NSRange(location: range.location, length: 0)
+                self?.setCurlEnabled(true)
+            }
+        }
+        let quick = UIAction(title: "Highlight", image: UIImage(systemName: "highlighter")) { [weak self, weak textView] _ in
+            session.addHighlight(chapter: chapter, range: range, text: text, color: session.highlightColor)
+            textView?.selectedRange = NSRange(location: range.location, length: 0)
+            self?.setCurlEnabled(true)
+        }
+        items.insert(quick, at: 0)
+        items.append(UIMenu(title: "Color", image: UIImage(systemName: "paintpalette"), children: colors))
+        return UIMenu(children: [UIMenu(options: .displayInline, children: items)] + suggestedActions)
+    }
+
+    private static func swatch(_ c: HighlightColor) -> UIImage {
+        UIGraphicsImageRenderer(size: CGSize(width: 18, height: 18)).image { _ in
+            UIColor(rgb: c.hex).setFill()
+            UIBezierPath(ovalIn: CGRect(x: 1, y: 1, width: 16, height: 16)).fill()
+        }
+    }
+}
+
+/// A text view that knows which chapter it shows.
+final class PageTextView: UITextView {
+    var chapter = 0
+}
+
+/// One page: paper, the text (or PDF page), the running head and the page number.
+final class PageViewController: UIViewController {
+    let key: BookPagesController.PageKey
+    let geometry: PageGeometry
+    let leftPage: Bool
+    let spread: Bool
+
+    var theme: ReaderTheme = ReaderTheme.all[0]
+    var container: NSTextContainer?
+    weak var textDelegate: UITextViewDelegate?
+    var pdfPage: PDFPage?
+    var runningHead: String?
+    var runningHeadItalic = false
+    var folio: String?
+    var bookmarked = false
+
+    private(set) var textView: PageTextView?
+    private let headLabel = UILabel()
+    private let folioLabel = UILabel()
+    private let gutter = CAGradientLayer()
+    private let ribbon = RibbonView()
+
+    init(key: BookPagesController.PageKey, geometry: PageGeometry, leftPage: Bool, spread: Bool) {
+        self.key = key
+        self.geometry = geometry
+        self.leftPage = leftPage
+        self.spread = spread
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = theme.paper
+        view.layer.addSublayer(gutter)
+
+        if let container {
+            let frame = geometry.textFrame(leftPage: leftPage || !spread)
+            let tv = PageTextView(frame: frame, textContainer: container)
+            tv.chapter = key.chapter
+            tv.isEditable = false
+            tv.isSelectable = true
+            tv.isScrollEnabled = false
+            tv.backgroundColor = .clear
+            tv.textContainerInset = .zero
+            tv.dataDetectorTypes = []
+            tv.showsVerticalScrollIndicator = false
+            tv.delegate = textDelegate
+            tv.tintColor = theme.isDark ? UIColor(rgb: "#e9c983") : UIColor(rgb: "#2f6b57")
+            view.addSubview(tv)
+            textView = tv
+        } else if let pdfPage {
+            let pv = PDFPageDrawingView(page: pdfPage)
+            let inset: CGFloat = 18
+            pv.frame = view.bounds.insetBy(dx: inset, dy: inset + 14)
+            pv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            view.addSubview(pv)
+        }
+
+        headLabel.textAlignment = .center
+        folioLabel.textAlignment = .center
+        view.addSubview(headLabel)
+        view.addSubview(folioLabel)
+        view.addSubview(ribbon)
+        applyDecorations()
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        let b = view.bounds
+        let text = geometry.textFrame(leftPage: leftPage || !spread)
+        headLabel.frame = CGRect(x: text.minX, y: max(20, geometry.top - 38), width: text.width, height: 18)
+        folioLabel.frame = CGRect(x: text.minX, y: b.height - geometry.bottom + 18, width: text.width, height: 18)
+        if spread {
+            let w: CGFloat = 46
+            gutter.frame = leftPage ? CGRect(x: b.width - w, y: 0, width: w, height: b.height) : CGRect(x: 0, y: 0, width: w, height: b.height)
+        } else {
+            gutter.frame = .zero
+        }
+        ribbon.frame = CGRect(x: spread && leftPage ? 40 : b.width - 58, y: -2, width: 18, height: 64)
+    }
+
+    func applyDecorations() {
+        guard isViewLoaded else { return }
+        view.backgroundColor = theme.paper
+        let shade = theme.isDark ? UIColor.black.withAlphaComponent(0.45) : UIColor(rgb: "#1c2420").withAlphaComponent(0.11)
+        let soft = shade.withAlphaComponent(0)
+        gutter.colors = leftPage ? [soft.cgColor, shade.withAlphaComponent(shade.cgColor.alpha * 0.35).cgColor, shade.cgColor]
+                                 : [shade.cgColor, shade.withAlphaComponent(shade.cgColor.alpha * 0.35).cgColor, soft.cgColor]
+        gutter.locations = [0, 0.6, 1]
+        gutter.startPoint = CGPoint(x: 0, y: 0.5)
+        gutter.endPoint = CGPoint(x: 1, y: 0.5)
+
+        if let head = runningHead, !head.isEmpty {
+            if runningHeadItalic {
+                headLabel.attributedText = NSAttributedString(string: head, attributes: [
+                    .font: DR.uiDisplay(14, italic: true), .foregroundColor: theme.muted
+                ])
+            } else {
+                headLabel.attributedText = NSAttributedString(string: head.uppercased(), attributes: [
+                    .font: DR.uiSans(9.5, weight: .medium), .foregroundColor: theme.muted, .kern: 1.6
+                ])
+            }
+        } else {
+            headLabel.attributedText = nil
+        }
+        folioLabel.attributedText = folio.map {
+            NSAttributedString(string: $0, attributes: [.font: DR.uiDisplay(14), .foregroundColor: theme.muted])
+        }
+        ribbon.color = theme.isDark ? UIColor(rgb: "#b8433c") : UIColor(rgb: "#9e2f2a")
+        ribbon.isHidden = !bookmarked
+        textView?.tintColor = theme.isDark ? UIColor(rgb: "#e9c983") : UIColor(rgb: "#2f6b57")
+    }
+}
+
+/// A satin ribbon hanging from the top of a bookmarked page.
+final class RibbonView: UIView {
+    var color: UIColor = .red { didSet { setNeedsDisplay() } }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isOpaque = false
+        isUserInteractionEnabled = false
+        layer.shadowColor = UIColor.black.cgColor
+        layer.shadowOpacity = 0.25
+        layer.shadowRadius = 2
+        layer.shadowOffset = CGSize(width: 0, height: 1)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func draw(_ rect: CGRect) {
+        let w = bounds.width, h = bounds.height
+        let path = UIBezierPath()
+        path.move(to: .zero)
+        path.addLine(to: CGPoint(x: w, y: 0))
+        path.addLine(to: CGPoint(x: w, y: h))
+        path.addLine(to: CGPoint(x: w / 2, y: h - w * 0.55))
+        path.addLine(to: CGPoint(x: 0, y: h))
+        path.close()
+        color.setFill()
+        path.fill()
+        // Satin sheen down the middle.
+        let ctx = UIGraphicsGetCurrentContext()
+        ctx?.saveGState()
+        path.addClip()
+        let sheen = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                               colors: [UIColor.white.withAlphaComponent(0).cgColor,
+                                        UIColor.white.withAlphaComponent(0.28).cgColor,
+                                        UIColor.white.withAlphaComponent(0).cgColor] as CFArray,
+                               locations: [0, 0.45, 1])!
+        ctx?.drawLinearGradient(sheen, start: CGPoint(x: 0, y: 0), end: CGPoint(x: w, y: 0), options: [])
+        ctx?.restoreGState()
+    }
+}
+
+/// Draws one PDF page, fitted to the space.
+final class PDFPageDrawingView: UIView {
+    let page: PDFPage
+
+    init(page: PDFPage) {
+        self.page = page
+        super.init(frame: .zero)
+        backgroundColor = .clear
+        contentMode = .redraw
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func draw(_ rect: CGRect) {
+        guard let ctx = UIGraphicsGetCurrentContext() else { return }
+        let box = page.bounds(for: .cropBox)
+        guard box.width > 0, box.height > 0 else { return }
+        let scale = min(bounds.width / box.width, bounds.height / box.height)
+        let w = box.width * scale, h = box.height * scale
+        let origin = CGPoint(x: (bounds.width - w) / 2, y: (bounds.height - h) / 2)
+        UIColor.white.setFill()
+        ctx.fill(CGRect(x: origin.x, y: origin.y, width: w, height: h))
+        ctx.saveGState()
+        ctx.translateBy(x: origin.x, y: origin.y + h)
+        ctx.scaleBy(x: scale, y: -scale)
+        ctx.translateBy(x: -box.minX, y: -box.minY)
+        page.draw(with: .cropBox, to: ctx)
+        ctx.restoreGState()
+    }
+}
+
+/// Puts the page controller into SwiftUI.
+struct BookPagesView: UIViewControllerRepresentable {
+    @ObservedObject var session: ReaderSession
+    let spread: Bool
+
+    func makeUIViewController(context: Context) -> BookPagesController {
+        BookPagesController(session: session, spread: spread)
+    }
+
+    func updateUIViewController(_ controller: BookPagesController, context: Context) {}
+}

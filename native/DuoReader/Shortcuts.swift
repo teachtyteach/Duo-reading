@@ -8,7 +8,9 @@ struct ContinueReadingIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult {
-        NativeBridge.shared.send("window.duoContinue && window.duoContinue()")
+        // The app may still be starting, so leave a note as well as sending the message.
+        UserDefaults.standard.set(true, forKey: "pendingContinue")
+        NotificationCenter.default.post(name: .duoContinueReading, object: nil)
         return .result()
     }
 }

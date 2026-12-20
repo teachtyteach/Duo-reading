@@ -1,0 +1,277 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+/// The open-screen library: the current book large on the left, its details on the right, the shelf below.
+struct LibraryView: View {
+    @EnvironmentObject private var store: LibraryStore
+    var onOpen: (BookRecord) -> Void
+
+    @State private var importing = false
+    @State private var confirmRemove: BookRecord?
+
+    var body: some View {
+        GeometryReader { geo in
+            let book = store.current
+            let shelfHeight: CGFloat = min(128, geo.size.height * 0.2)
+            ZStack {
+                background(book?.clothHex ?? "#17463a", size: geo.size)
+
+                // The Duo's hinge, barely there.
+                LinearGradient(colors: [.clear, .black.opacity(0.22), .white.opacity(0.05), .clear],
+                               startPoint: .leading, endPoint: .trailing)
+                    .frame(width: 10)
+                    .position(x: geo.size.width / 2, y: geo.size.height / 2)
+                    .allowsHitTesting(false)
+
+                VStack(spacing: 0) {
+                    header
+                        .padding(.horizontal, 34)
+                        .padding(.top, max(16, geo.safeAreaInsets.top + 6))
+
+                    if let book {
+                        HStack(spacing: 0) {
+                            hero(book, height: min(geo.size.height - shelfHeight - 150, 380))
+                                .frame(width: geo.size.width / 2)
+                            details(book)
+                                .frame(width: geo.size.width / 2, alignment: .leading)
+                        }
+                        .frame(maxHeight: .infinity)
+                    } else {
+                        emptyState.frame(maxHeight: .infinity)
+                    }
+
+                    shelf(height: shelfHeight)
+                        .padding(.bottom, max(18, geo.safeAreaInsets.bottom + 8))
+                }
+            }
+            .animation(.easeInOut(duration: 0.55), value: book?.id)
+        }
+        .ignoresSafeArea()
+        .preferredColorScheme(.dark)
+        .fileImporter(isPresented: $importing, allowedContentTypes: Self.importTypes, allowsMultipleSelection: true) { result in
+            if case .success(let urls) = result { store.importFiles(urls) }
+        }
+        .overlay(alignment: .top) {
+            if let message = store.importMessage {
+                Text(message)
+                    .font(DR.sans(14, weight: .medium))
+                    .foregroundStyle(DR.cream)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 10)
+                    .glass(Capsule())
+                    .padding(.top, 18)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .animation(.spring(response: 0.4, dampingFraction: 0.85), value: store.importMessage)
+        .confirmationDialog("Remove “\(confirmRemove?.title ?? "")” from your library?",
+                            isPresented: Binding(get: { confirmRemove != nil }, set: { if !$0 { confirmRemove = nil } }),
+                            titleVisibility: .visible) {
+            Button("Remove", role: .destructive) {
+                if let b = confirmRemove { withAnimation { store.remove(b.id) } }
+                confirmRemove = nil
+            }
+        }
+    }
+
+    static var importTypes: [UTType] {
+        var types: [UTType] = [.pdf, .plainText]
+        if let epub = UTType("org.idpf.epub-container") { types.insert(epub, at: 0) }
+        return types
+    }
+
+    // MARK: - Pieces
+
+    private func background(_ hex: String, size: CGSize) -> some View {
+        let g = DR.ground(for: hex)
+        return ZStack {
+            RadialGradient(colors: [g.top, g.mid, g.bottom], center: UnitPoint(x: 0.28, y: 0.3),
+                           startRadius: 10, endRadius: max(size.width, size.height) * 0.85)
+            GrainOverlay(opacity: 0.12)
+            // Vignette.
+            RadialGradient(colors: [.clear, .black.opacity(0.35)], center: .center,
+                           startRadius: min(size.width, size.height) * 0.35, endRadius: max(size.width, size.height) * 0.75)
+        }
+        .ignoresSafeArea()
+    }
+
+    private var header: some View {
+        HStack {
+            Text("Duo Reader")
+                .font(DR.display(24))
+                .foregroundStyle(DR.cream)
+            Spacer()
+            Button {
+                importing = true
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(DR.cream)
+                    .frame(width: 40, height: 40)
+                    .glass(Circle())
+            }
+            .accessibilityLabel("Add books")
+        }
+        .frame(height: 48)
+    }
+
+    private func hero(_ book: BookRecord, height: CGFloat) -> some View {
+        Button {
+            onOpen(book)
+        } label: {
+            Book3D(book: book, height: max(160, height))
+                .id(book.id)
+                .transition(.asymmetric(insertion: .scale(scale: 0.94).combined(with: .opacity), removal: .opacity))
+        }
+        .buttonStyle(PressableStyle())
+        .accessibilityHint("Opens the book")
+    }
+
+    private func details(_ book: BookRecord) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(statusLine(book))
+                .font(DR.sans(13, weight: .medium))
+                .foregroundStyle(DR.cream.opacity(0.62))
+                .lineLimit(1)
+                .padding(.bottom, 14)
+
+            Text(book.title)
+                .font(DR.display(54))
+                .foregroundStyle(DR.cream)
+                .lineSpacing(-6)
+                .lineLimit(3)
+                .minimumScaleFactor(0.5)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if !book.author.isEmpty {
+                Text(book.author)
+                    .font(DR.display(21, italic: true))
+                    .foregroundStyle(DR.gold.opacity(0.85))
+                    .padding(.top, 10)
+            }
+
+            ChapterSegments(weights: book.format == .pdf ? [1] : book.chapterWeights, progress: book.progress)
+                .frame(maxWidth: 360)
+                .padding(.top, 26)
+
+            HStack {
+                Text(pageLine(book))
+                Spacer()
+                if book.minutesLeft > 0 && book.progress > 0 { Text(timeLeft(book.minutesLeft)) }
+            }
+            .font(DR.sans(12.5))
+            .foregroundStyle(DR.cream.opacity(0.6))
+            .frame(maxWidth: 360)
+            .padding(.top, 10)
+
+            Button {
+                onOpen(book)
+            } label: {
+                HStack(spacing: 9) {
+                    Image(systemName: "play.fill").font(.system(size: 13))
+                    Text(book.progress <= 0.001 ? "Start reading" : (book.finished ? "Read again" : "Resume"))
+                        .font(DR.sans(16, weight: .semibold))
+                }
+                .foregroundStyle(Color(rgb: "#13201b"))
+                .padding(.horizontal, 24)
+                .frame(height: 48)
+                .background(Capsule().fill(DR.cream))
+                .shadow(color: .black.opacity(0.3), radius: 10, y: 4)
+            }
+            .buttonStyle(PressableStyle())
+            .padding(.top, 26)
+        }
+        .padding(.leading, 40)
+        .padding(.trailing, 44)
+    }
+
+    private func shelf(height: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("On your shelf")
+                    .font(DR.display(23))
+                    .foregroundStyle(DR.cream)
+                Spacer()
+                Text(store.books.count == 1 ? "1 book" : "\(store.books.count) books")
+                    .font(DR.sans(12.5))
+                    .foregroundStyle(DR.cream.opacity(0.55))
+            }
+            .padding(.horizontal, 34)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .bottom, spacing: 24) {
+                    ForEach(store.sortedByRecent) { b in
+                        VStack(spacing: 7) {
+                            Book3D(book: b, height: height)
+                            Circle()
+                                .fill(DR.gold)
+                                .frame(width: 4, height: 4)
+                                .opacity(b.id == store.current?.id ? 1 : 0)
+                        }
+                        .onTapGesture {
+                            if b.id == store.current?.id {
+                                onOpen(b)
+                            } else {
+                                UISelectionFeedbackGenerator().selectionChanged()
+                                withAnimation(.spring(response: 0.45, dampingFraction: 0.86)) { store.select(b.id) }
+                            }
+                        }
+                        .contextMenu {
+                            Button { onOpen(b) } label: { Label("Open", systemImage: "book") }
+                            Button(role: .destructive) { confirmRemove = b } label: { Label("Remove", systemImage: "trash") }
+                        }
+                    }
+                }
+                .padding(.horizontal, 34)
+                .padding(.top, 6)
+                .padding(.bottom, 4)
+            }
+        }
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 14) {
+            Text("Your shelf is empty")
+                .font(DR.display(34))
+                .foregroundStyle(DR.cream)
+            Text("Add EPUB, PDF or text files with the + button.")
+                .font(DR.sans(15))
+                .foregroundStyle(DR.cream.opacity(0.65))
+        }
+    }
+
+    // MARK: - Words
+
+    private func statusLine(_ book: BookRecord) -> String {
+        if book.format == .pdf { return book.progress > 0 ? "PDF · page \(book.position.offset + 1) of \(book.chapterWeights.first ?? 0)" : "PDF" }
+        let count = book.chapterTitles.count
+        if book.progress <= 0.001 {
+            return count > 1 ? "\(count) chapters" : "Short story"
+        }
+        let chapter = book.position.chapter
+        let numeral = book.currentNumeral.isEmpty ? "\(chapter + 1)" : book.currentNumeral
+        let of = count > 1 ? " of \(Roman.isNumeralLike(numeral) && Int(numeral) == nil ? Roman.numeral(count) : "\(count)")" : ""
+        let title = book.currentChapterTitle
+        return "Chapter \(numeral)\(of)\(title.isEmpty || Roman.isNumeralLike(title) ? "" : " · \(title)")"
+    }
+
+    private func pageLine(_ book: BookRecord) -> String {
+        if let page = book.pageNumber, let total = book.totalPages { return "Page \(page) of \(total)" }
+        return "\(Int((book.progress * 100).rounded()))% read"
+    }
+
+    private func timeLeft(_ minutes: Int) -> String {
+        if minutes < 60 { return "\(minutes) min left" }
+        let h = minutes / 60, m = minutes % 60
+        return m == 0 ? "\(h) h left" : "\(h) h \(m) min left"
+    }
+}
+
+/// Buttons that sink a little when pressed.
+struct PressableStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.965 : 1)
+            .animation(.spring(response: 0.25, dampingFraction: 0.7), value: configuration.isPressed)
+    }
+}

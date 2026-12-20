@@ -1,0 +1,220 @@
+import SwiftUI
+
+extension Notification.Name {
+    static let duoContinueReading = Notification.Name("duoContinueReading")
+}
+
+/// Decides what the Duo shows: the cover when folded, the library and two-page reader when open.
+struct NativeRoot: View {
+    @StateObject private var store = LibraryStore()
+    @State private var session: ReaderSession?
+    @State private var openError: String?
+    @Environment(\.scenePhase) private var scenePhase
+
+    var body: some View {
+        GeometryReader { geo in
+            let size = geo.size
+            // The outer screen is 1398×2034 pixels (about 466×678 points); the inner one 2670×1878.
+            let folded = max(size.width, size.height) < 760 || Self.onOuterScreen()
+            let spread = size.width > size.height
+            ZStack {
+                if folded {
+                    OuterCoverView()
+                        .transition(.opacity)
+                } else {
+                    LibraryView(onOpen: openBook)
+                    if let session {
+                        ReaderScreen(session: session, spread: spread, onClose: closeBook)
+                            .transition(.asymmetric(
+                                insertion: .scale(scale: 0.94, anchor: .leading).combined(with: .opacity),
+                                removal: .opacity.combined(with: .scale(scale: 0.97))))
+                            .zIndex(1)
+                    }
+                }
+            }
+            .animation(.easeInOut(duration: 0.35), value: folded)
+            .onChange(of: folded) { _, isFolded in
+                if isFolded, let session {
+                    session.store.update(session.book)
+                    session.store.saveNow()
+                }
+            }
+        }
+        .ignoresSafeArea()
+        .environmentObject(store)
+        .onOpenURL { url in
+            if url.isFileURL {
+                store.importFiles([url])
+            } else {
+                continueReading()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .duoContinueReading)) { _ in
+            continueReading()
+        }
+        .onAppear {
+            if UserDefaults.standard.bool(forKey: "pendingContinue") {
+                UserDefaults.standard.set(false, forKey: "pendingContinue")
+                continueReading()
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background {
+                session?.pause()
+                store.saveNow()
+            }
+        }
+        .alert("Couldn’t open this book", isPresented: Binding(get: { openError != nil }, set: { if !$0 { openError = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(openError ?? "")
+        }
+    }
+
+    static func onOuterScreen() -> Bool {
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        guard let native = scene?.screen.nativeBounds.size, native.width > 0 else { return false }
+        let short = min(native.width, native.height), long = max(native.width, native.height)
+        // Only the Duo's outer screen is this squat (ordinary iPhones are much taller and thinner).
+        return short < 1600 && long > 1900 && short / long > 0.6
+    }
+
+    private func continueReading() {
+        UserDefaults.standard.set(false, forKey: "pendingContinue")
+        guard session == nil, let book = store.current else { return }
+        openBook(book)
+    }
+
+    private func openBook(_ book: BookRecord) {
+        do {
+            let s = try ReaderSession(book: store.book(book.id) ?? book, store: store)
+            s.showControls = false
+            UIImpactFeedbackGenerator(style: .soft).impactOccurred()
+            withAnimation(.spring(response: 0.5, dampingFraction: 0.88)) { session = s }
+        } catch {
+            openError = error.localizedDescription
+        }
+    }
+
+    private func closeBook() {
+        session?.close()
+        withAnimation(.spring(response: 0.45, dampingFraction: 0.9)) { session = nil }
+    }
+}
+
+/// The folded Duo: just the cover of the book you're reading. Swipe to pick another book.
+struct OuterCoverView: View {
+    @EnvironmentObject private var store: LibraryStore
+    @State private var selection: String = ""
+
+    private var books: [BookRecord] {
+        var list = Array(store.sortedByRecent.prefix(12))
+        if let current = store.current, let i = list.firstIndex(where: { $0.id == current.id }), i != 0 {
+            list.remove(at: i)
+            list.insert(current, at: 0)
+        }
+        return list
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            if books.isEmpty {
+                VStack(spacing: 10) {
+                    Text("Duo Reader").font(DR.display(40)).foregroundStyle(DR.cream)
+                    Text("Open to add a book").font(DR.sans(14)).foregroundStyle(DR.cream.opacity(0.6))
+                }
+            } else {
+                TabView(selection: $selection) {
+                    ForEach(books) { book in
+                        FullCover(book: book)
+                            .tag(book.id)
+                    }
+                }
+                .tabViewStyle(.page(indexDisplayMode: .never))
+                .ignoresSafeArea()
+            }
+        }
+        .onAppear { selection = store.current?.id ?? books.first?.id ?? "" }
+        .onChange(of: selection) { _, id in
+            if !id.isEmpty, id != store.current?.id {
+                UISelectionFeedbackGenerator().selectionChanged()
+                store.select(id)
+                store.writeWidgetSnapshot()
+            }
+        }
+        .preferredColorScheme(.dark)
+        .statusBarHidden(true)
+    }
+}
+
+/// One book's cover filling the outer screen.
+struct FullCover: View {
+    let book: BookRecord
+    @EnvironmentObject private var store: LibraryStore
+
+    private var whereLine: String? {
+        guard book.progress > 0.001 else { return nil }
+        if book.format == .pdf { return "Page \(book.position.offset + 1)" }
+        let numeral = book.currentNumeral
+        let chapter = numeral.isEmpty ? "Chapter \(book.position.chapter + 1)" : "Chapter \(numeral)"
+        if let page = book.pageNumber { return "\(chapter) · page \(page)" }
+        return "\(chapter) · \(Int((book.progress * 100).rounded()))%"
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .bottom) {
+                if let image = store.coverImage(for: book) {
+                    Image(uiImage: image)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .clipped()
+                    // Keep the small text readable on any art.
+                    LinearGradient(colors: [.clear, .black.opacity(0.55)], startPoint: .center, endPoint: .bottom)
+                    VStack(spacing: 6) {
+                        if let whereLine {
+                            Text(whereLine).font(DR.display(17, italic: true)).foregroundStyle(DR.gold)
+                        }
+                        hint
+                    }
+                    .padding(.bottom, 20)
+                } else {
+                    GeneratedCover(book: book, footer: whereLine)
+                        .frame(width: geo.size.width, height: geo.size.height)
+                    hint.padding(.bottom, 16)
+                }
+                // Spine at the fold side, and a soft sheen like cloth or paper.
+                HStack(spacing: 0) {
+                    LinearGradient(stops: [
+                        .init(color: .black.opacity(0.5), location: 0),
+                        .init(color: .black.opacity(0.12), location: 0.55),
+                        .init(color: .white.opacity(0.07), location: 0.8),
+                        .init(color: .clear, location: 1)
+                    ], startPoint: .leading, endPoint: .trailing)
+                    .frame(width: 28)
+                    Spacer()
+                }
+                .allowsHitTesting(false)
+                LinearGradient(stops: [
+                    .init(color: .white.opacity(0.09), location: 0),
+                    .init(color: .clear, location: 0.4),
+                    .init(color: .clear, location: 0.7),
+                    .init(color: .black.opacity(0.22), location: 1)
+                ], startPoint: .topLeading, endPoint: .bottomTrailing)
+                .allowsHitTesting(false)
+            }
+        }
+        .ignoresSafeArea()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(book.title). \(whereLine ?? "Not started"). Open the phone to read.")
+    }
+
+    private var hint: some View {
+        Text("OPEN TO READ")
+            .font(DR.sans(10.5, weight: .medium))
+            .tracking(1.6)
+            .foregroundStyle(DR.cream.opacity(0.55))
+    }
+}

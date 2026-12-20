@@ -1,6 +1,7 @@
 import Foundation
 import AVFoundation
 import MediaPlayer
+import UIKit
 
 /// Reads the book aloud with the best voice on the phone. Each word lights up as it's spoken,
 /// pages turn by themselves, and it keeps going with the phone folded or locked.
@@ -12,9 +13,15 @@ final class Narrator: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         didSet { UserDefaults.standard.set(rate, forKey: "narratorRate") }
     }
 
+    /// The paragraph being read and the word within it, for the listening stand.
+    @Published private(set) var spokenText = ""
+    @Published private(set) var spokenRange: NSRange?
+
     weak var session: ReaderSession?
     private let synth = AVSpeechSynthesizer()
     private var offsets: [ObjectIdentifier: Int] = [:]
+    private var texts: [ObjectIdentifier: String] = [:]
+    private var currentBase = 0
     private var lastID: ObjectIdentifier?
     private var chapter = 0
     private var remoteReady = false
@@ -54,6 +61,21 @@ final class Narrator: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
+    /// Jumps a paragraph forward or back.
+    func skip(forward: Bool) {
+        guard let session, isActive else { return }
+        let text = session.chapterText(chapter) as NSString
+        if forward {
+            let next = text.range(of: "\n", options: [], range: NSRange(location: min(currentBase, text.length), length: text.length - min(currentBase, text.length)))
+            if next.location == NSNotFound { finishedChapter() } else { start(chapter: chapter, offset: next.location + 1) }
+        } else {
+            let before = max(0, currentBase - 2)
+            let prev = text.range(of: "\n", options: .backwards, range: NSRange(location: 0, length: before))
+            start(chapter: chapter, offset: prev.location == NSNotFound ? 0 : prev.location + 1)
+        }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
     func setRate(_ value: Double) {
         rate = value
         guard isActive, let session else { return }
@@ -66,6 +88,7 @@ final class Narrator: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         guard let session, !session.isPDF, session.chapters.indices.contains(chapter) else { return }
         synth.stopSpeaking(at: .immediate)
         offsets.removeAll()
+        texts.removeAll()
         lastID = nil
         self.chapter = chapter
         activateAudio()
@@ -87,6 +110,7 @@ final class Narrator: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
                 u.prefersAssistiveTechnologySettings = false
                 u.postUtteranceDelay = piece.count < 80 ? 0.55 : 0.28
                 offsets[ObjectIdentifier(u)] = location
+                texts[ObjectIdentifier(u)] = piece
                 lastID = ObjectIdentifier(u)
                 synth.speak(u)
                 count += 1
@@ -132,16 +156,21 @@ final class Narrator: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
     private func spoke(_ id: ObjectIdentifier, range: NSRange) {
         guard let base = offsets[id] else { return }
+        spokenRange = range
         session?.pages?.showSpoken(chapter: chapter, range: NSRange(location: base + range.location, length: range.length))
     }
 
     private func began(_ id: ObjectIdentifier) {
         guard let base = offsets[id] else { return }
+        currentBase = base
+        spokenText = texts[id] ?? ""
+        spokenRange = nil
         session?.narratorReached(chapter: chapter, offset: base)
     }
 
     private func finished(_ id: ObjectIdentifier) {
         offsets[id] = nil
+        texts[id] = nil
         if id == lastID {
             lastID = nil
             session?.pages?.showSpoken(chapter: chapter, range: nil)

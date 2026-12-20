@@ -37,6 +37,7 @@ struct NativeRoot: View {
             }
             .animation(.easeInOut(duration: 0.35), value: folded)
             .onChange(of: folded) { _, isFolded in
+                if isFolded { FoldFeel.shared.closedShut() }
                 if isFolded, let session {
                     session.store.update(session.book)
                     session.store.saveNow()
@@ -54,7 +55,10 @@ struct NativeRoot: View {
         .modifier(HingeReader { openness, fullyOpen in
             hinge = openness
             hingeFull = fullyOpen
-            if let openness { session?.hingeMoved(openness: openness, fullyOpen: fullyOpen) }
+            if let openness {
+                if !fullyOpen { FoldFeel.shared.moving(openness: openness) }
+                session?.hingeMoved(openness: openness, fullyOpen: fullyOpen)
+            }
         })
         .onOpenURL { url in
             if url.isFileURL {
@@ -118,6 +122,41 @@ struct NativeRoot: View {
     private func closeBook() {
         session?.close()
         withAnimation(.spring(response: 0.45, dampingFraction: 0.9)) { session = nil }
+    }
+}
+
+/// A satin bookmark ribbon with a forked end. It sways a little as you tilt the phone.
+struct SatinRibbon: View {
+    @ObservedObject private var tilt = Tilt.shared
+
+    var body: some View {
+        RibbonShape()
+            .fill(LinearGradient(colors: [Color(rgb: "#7d1f22"), Color(rgb: "#b23a36"), Color(rgb: "#8a2427")],
+                                 startPoint: .leading, endPoint: .trailing))
+            .overlay(
+                RibbonShape().fill(LinearGradient(colors: [.white.opacity(0), .white.opacity(0.28), .white.opacity(0)],
+                                                  startPoint: UnitPoint(x: 0.2 + tilt.x * 0.3, y: 0),
+                                                  endPoint: UnitPoint(x: 0.8 + tilt.x * 0.3, y: 1)))
+            )
+            .shadow(color: .black.opacity(0.45), radius: 3, x: 1, y: 2)
+            .rotationEffect(.degrees(tilt.x * 4), anchor: .top)
+            .animation(.interpolatingSpring(stiffness: 60, damping: 7), value: tilt.x)
+            .onAppear { tilt.start() }
+            .onDisappear { tilt.stop() }
+            .accessibilityHidden(true)
+    }
+}
+
+struct RibbonShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var p = Path()
+        p.move(to: CGPoint(x: rect.minX, y: rect.minY))
+        p.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
+        p.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+        p.addLine(to: CGPoint(x: rect.midX, y: rect.maxY - rect.width * 0.6))
+        p.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
+        p.closeSubpath()
+        return p
     }
 }
 
@@ -196,9 +235,6 @@ struct OuterCoverView: View {
             selection = store.current?.id ?? books.first?.id
             settled = false
             withAnimation(.spring(response: 0.45, dampingFraction: 0.78)) { settled = true }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-                UIImpactFeedbackGenerator(style: .rigid).impactOccurred(intensity: 0.6)
-            }
         }
         .onChange(of: selection) { _, id in
             if let id, id != store.current?.id {
@@ -268,6 +304,13 @@ struct FullCover: View {
                     .init(color: .black.opacity(0.22), location: 1)
                 ], startPoint: .topLeading, endPoint: .bottomTrailing)
                 .allowsHitTesting(false)
+
+                // The ribbon marking your page, hanging out of the bottom of the book.
+                if book.progress > 0.001 && !book.finished {
+                    SatinRibbon()
+                        .frame(width: 24, height: min(150, geo.size.height * 0.2))
+                        .position(x: geo.size.width * 0.8, y: geo.size.height - min(150, geo.size.height * 0.2) / 2 + 4)
+                }
             }
         }
         .accessibilityElement(children: .ignore)

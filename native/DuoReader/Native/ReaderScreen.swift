@@ -22,9 +22,13 @@ struct ReaderScreen: View {
                 BookPagesView(session: session, spread: spread)
                     .id(spread)
                     .ignoresSafeArea(edges: .vertical)
-                if session.showControls {
+                if session.showControls && !(session.standing && !spread) {
                     controls(width: geo.size.width)
                         .transition(.opacity)
+                }
+                if session.standing && !spread {
+                    ListeningStand(session: session, narrator: session.narrator)
+                        .transition(.opacity.combined(with: .scale(scale: 0.98)))
                 }
             }
         }
@@ -105,6 +109,130 @@ struct ReaderScreen: View {
                 .font(.system(size: 16, weight: .regular))
                 .foregroundStyle(tint ?? .primary)
                 .frame(width: 42, height: 40)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(PressableStyle())
+        .accessibilityLabel(label)
+    }
+}
+
+/// Half-open and standing like a laptop: the top half shows the words being read, large;
+/// the bottom half is a lectern of controls you can reach on the table.
+struct ListeningStand: View {
+    @ObservedObject var session: ReaderSession
+    @ObservedObject var narrator: Narrator
+
+    var body: some View {
+        GeometryReader { geo in
+            let g = DR.ground(for: session.book.clothHex)
+            let accent = Color(uiColor: UIColor(rgb: session.book.clothHex).mixed(with: UIColor(rgb: "#e9c983"), 0.55))
+            ZStack {
+                RadialGradient(colors: [g.top, g.mid, g.bottom], center: .top, startRadius: 0,
+                               endRadius: max(geo.size.width, geo.size.height))
+                    .ignoresSafeArea()
+                GrainOverlay(opacity: 0.12).ignoresSafeArea()
+
+                VStack(spacing: 0) {
+                    // Top half: the words.
+                    Group {
+                        if narrator.isActive && !narrator.spokenText.isEmpty {
+                            Text(spoken(accent: accent))
+                                .font(DR.display(min(40, geo.size.width / 15)))
+                                .foregroundStyle(DR.cream.opacity(0.55))
+                                .multilineTextAlignment(.center)
+                                .lineSpacing(4)
+                                .minimumScaleFactor(0.5)
+                                .padding(.horizontal, 40)
+                                .animation(.easeOut(duration: 0.12), value: narrator.spokenRange?.location)
+                        } else {
+                            HStack(spacing: 26) {
+                                Book3D(book: session.book, height: min(220, geo.size.height * 0.32), shimmer: true)
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Text(session.book.title)
+                                        .font(DR.display(32))
+                                        .foregroundStyle(DR.cream)
+                                        .lineLimit(3)
+                                    Text(session.chapterLabel)
+                                        .font(DR.sans(14))
+                                        .foregroundStyle(DR.cream.opacity(0.65))
+                                }
+                            }
+                            .padding(.horizontal, 36)
+                        }
+                    }
+                    .frame(height: geo.size.height / 2)
+
+                    // Bottom half: the lectern.
+                    VStack(spacing: 22) {
+                        HStack {
+                            Text(session.chapterLabel).font(DR.sans(13, weight: .semibold))
+                            Spacer()
+                            Text(session.pageLabel).font(DR.sans(13)).monospacedDigit()
+                        }
+                        .foregroundStyle(DR.cream.opacity(0.75))
+                        ChapterSegments(weights: session.book.chapterWeights, progress: session.book.progress)
+
+                        HStack(spacing: 44) {
+                            standButton("gobackward", size: 26, label: "Back a paragraph") { narrator.skip(forward: false) }
+                                .opacity(narrator.isActive ? 1 : 0.35)
+                            Button {
+                                narrator.toggle()
+                            } label: {
+                                Image(systemName: narrator.isPlaying ? "pause.fill" : "play.fill")
+                                    .font(.system(size: 34, weight: .semibold))
+                                    .foregroundStyle(Color(rgb: "#13201b"))
+                                    .frame(width: 92, height: 92)
+                                    .background(Circle().fill(DR.cream))
+                                    .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
+                                    .contentTransition(.symbolEffect(.replace))
+                            }
+                            .buttonStyle(PressableStyle())
+                            .accessibilityLabel(narrator.isPlaying ? "Pause" : "Read aloud")
+                            standButton("goforward", size: 26, label: "Forward a paragraph") { narrator.skip(forward: true) }
+                                .opacity(narrator.isActive ? 1 : 0.35)
+                        }
+
+                        Menu {
+                            ForEach([0.8, 1.0, 1.15, 1.3, 1.5], id: \.self) { r in
+                                Button(ListenButton.label(r)) { narrator.setRate(r) }
+                            }
+                        } label: {
+                            Text(narrator.rate == 1 ? "Normal speed" : String(format: "%g×", narrator.rate))
+                                .font(DR.sans(13, weight: .medium))
+                                .foregroundStyle(DR.cream.opacity(0.8))
+                                .padding(.horizontal, 14)
+                                .frame(height: 32)
+                                .glass(Capsule())
+                        }
+                    }
+                    .padding(.horizontal, 44)
+                    .padding(.top, 28)
+                    .frame(height: geo.size.height / 2, alignment: .top)
+                }
+            }
+        }
+        .environment(\.colorScheme, .dark)
+    }
+
+    /// The paragraph with the word being spoken lit up.
+    private func spoken(accent: Color) -> AttributedString {
+        var text = AttributedString(narrator.spokenText)
+        if let r = narrator.spokenRange, let range = Range(r, in: narrator.spokenText),
+           let lower = AttributedString.Index(range.lowerBound, within: text),
+           let upper = AttributedString.Index(range.upperBound, within: text) {
+            // Words already read are bright; the rest waits, dimmer.
+            text[text.startIndex..<upper].foregroundColor = DR.cream
+            text[lower..<upper].foregroundColor = accent
+        }
+        return text
+    }
+
+    private func standButton(_ symbol: String, size: CGFloat, label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: size, weight: .medium))
+                .foregroundStyle(DR.cream)
+                .frame(width: 60, height: 60)
                 .contentShape(Rectangle())
         }
         .buttonStyle(PressableStyle())
@@ -251,6 +379,7 @@ struct ListenButton: View {
 struct ReaderSettingsSheet: View {
     @ObservedObject var session: ReaderSession
     @State private var size: Double = 17
+    @AppStorage("bookSounds") private var bookSounds = true
 
     var body: some View {
         ScrollView {
@@ -344,6 +473,9 @@ struct ReaderSettingsSheet: View {
                 }
 
                 Toggle("Justify text", isOn: $session.style.justify)
+                    .font(DR.sans(15))
+                    .tint(Color(uiColor: session.accent))
+                Toggle("Book sounds", isOn: $bookSounds)
                     .font(DR.sans(15))
                     .tint(Color(uiColor: session.accent))
             }

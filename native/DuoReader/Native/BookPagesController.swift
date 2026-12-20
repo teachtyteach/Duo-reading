@@ -16,7 +16,7 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
     private var displayLink: CADisplayLink?
     private(set) var openness: CGFloat = 1
     private var opennessLink: CADisplayLink?
-    private var opennessAnim: (from: CGFloat, to: CGFloat, start: CFTimeInterval, duration: Double, done: (() -> Void)?)?
+    private var opennessAnim: (curve: (Double) -> CGFloat, start: CFTimeInterval, duration: Double, done: (() -> Void)?)?
     private var geometry: PageGeometry?
     private var layouts: [Int: ChapterLayout] = [:]
     private var pageCache: [PageKey: PageViewController] = [:]
@@ -91,6 +91,7 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
             applyOpenness(0.45)
             animateOpenness(to: 1, duration: 0.75) {
                 UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.5)
+                FoldFeel.shared.settledOpen()
             }
         } else if let hinge = session.hingeOpenness {
             session.wantsOpeningAnimation = false
@@ -249,8 +250,22 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
 
     /// Eases the pages open or closed (when the hinge isn't driving it).
     func animateOpenness(to target: CGFloat, duration: Double, done: (() -> Void)? = nil) {
+        let from = openness
+        run(duration: duration, done: done) { t in
+            from + (target - from) * CGFloat(1 - pow(1 - t, 3))
+        }
+    }
+
+    /// The paper settling once the Duo lies flat: a small give, then still.
+    func settleBounce() {
+        run(duration: 0.7, done: nil) { t in
+            1 - CGFloat(0.07 * exp(-t * 6) * abs(sin(t * 13)))
+        }
+    }
+
+    private func run(duration: Double, done: (() -> Void)?, curve: @escaping (Double) -> CGFloat) {
         opennessLink?.invalidate()
-        opennessAnim = (openness, target, CACurrentMediaTime(), duration, done)
+        opennessAnim = (curve, CACurrentMediaTime(), duration, done)
         let link = CADisplayLink(target: self, selector: #selector(opennessStep(_:)))
         link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
         link.add(to: .main, forMode: .common)
@@ -260,8 +275,7 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
     @objc private func opennessStep(_ link: CADisplayLink) {
         guard let a = opennessAnim else { link.invalidate(); opennessLink = nil; return }
         let t = min(1, (CACurrentMediaTime() - a.start) / max(0.01, a.duration))
-        let eased = 1 - pow(1 - t, 3)
-        applyOpenness(a.from + (a.to - a.from) * CGFloat(eased))
+        applyOpenness(a.curve(t))
         if t >= 1 {
             link.invalidate()
             opennessLink = nil
@@ -467,6 +481,7 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
         leaf.layer.addSublayer(f.sheen)
         flip = f
         render(f)
+        FoldFeel.shared.rustle()
         return true
     }
 
@@ -756,8 +771,13 @@ final class PageViewController: UIViewController {
     var dropCap: PlacedDropCap?
     var showThrough: UIImage?
     /// How far the Duo is open: 1 flat, lower as it folds. The paper bows into the spine.
-    var openness: CGFloat = 1 { didSet { applyFold() } }
+    var openness: CGFloat = 1 { didSet { applyFold(); applyBend() } }
     private let foldShade = CAGradientLayer()
+    // Paper curving into the spine: the page is sliced into strips that tilt away near the fold.
+    private let bendLayer = CALayer()
+    private var bendStrips: [(image: CALayer, shade: CALayer)] = []
+    private let crevice = CAGradientLayer()
+    private var bendSnapshot: CGImage?
     /// Shadow cast by a page turning above this one.
     var dim: CGFloat = 0 { didSet { shadowView.alpha = dim; shadowView.isHidden = dim <= 0.001 } }
     private let shadowView = UIView()
@@ -839,6 +859,12 @@ final class PageViewController: UIViewController {
         shadowView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         shadowView.isHidden = true
         view.addSubview(shadowView)
+        bendLayer.isHidden = true
+        bendLayer.masksToBounds = true
+        view.layer.addSublayer(bendLayer)
+        crevice.startPoint = CGPoint(x: 0, y: 0.5)
+        crevice.endPoint = CGPoint(x: 1, y: 0.5)
+        bendLayer.addSublayer(crevice)
         foldShade.startPoint = CGPoint(x: 0, y: 0.5)
         foldShade.endPoint = CGPoint(x: 1, y: 0.5)
         view.layer.addSublayer(foldShade)
@@ -888,6 +914,85 @@ final class PageViewController: UIViewController {
             foldShade.colors = [deep, mid, soft, edge]
             foldShade.locations = [0, NSNumber(value: curve * 0.35), NSNumber(value: curve), 1]
         }
+    }
+
+    /// Bends the page: flat away from the spine, curving ever more steeply into it.
+    func applyBend() {
+        guard isViewLoaded, spread else { return }
+        let bend = view.window == nil ? 0 : max(0, min(1, 1 - openness))
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        guard bend > 0.015 else {
+            bendLayer.isHidden = true
+            bendSnapshot = nil
+            return
+        }
+        let b = view.bounds
+        if bendSnapshot == nil {
+            // Photograph the flat page once; while bent we show the strips instead.
+            bendLayer.isHidden = true
+            foldShade.isHidden = true
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = UIScreen.main.scale
+            let image = UIGraphicsImageRenderer(bounds: b, format: format).image { ctx in
+                view.layer.render(in: ctx.cgContext)
+            }
+            bendSnapshot = image.cgImage
+            foldShade.isHidden = false
+            bendStrips.forEach { $0.image.removeFromSuperlayer(); $0.shade.removeFromSuperlayer() }
+            bendStrips = (0..<29).map { _ -> (image: CALayer, shade: CALayer) in
+                let img = CALayer()
+                img.contents = bendSnapshot
+                img.contentsGravity = .resize
+                let shade = CALayer()
+                shade.backgroundColor = UIColor.black.cgColor
+                img.addSublayer(shade)
+                bendLayer.addSublayer(img)
+                return (img, shade)
+            }
+        }
+        bendLayer.frame = b
+        bendLayer.backgroundColor = theme.paper.cgColor
+        bendLayer.isHidden = false
+
+        let w = b.width, h = b.height
+        let region = w * (0.12 + 0.4 * bend)              // how much of the page curves
+        let maxTilt = Double(bend) * 1.32                  // up to about 75° at the spine
+        let flat = w - region
+        let n = bendStrips.count - 1                       // strip 0 is the flat part
+        var x: CGFloat = 0
+        // Work outward from the outer edge toward the spine.
+        for i in 0...n {
+            let (img, shade) = bendStrips[i]
+            var srcStart: CGFloat, srcWidth: CGFloat, tilt: Double
+            if i == 0 {
+                srcStart = 0; srcWidth = flat; tilt = 0
+            } else {
+                let step = region / CGFloat(n)
+                srcStart = flat + step * CGFloat(i - 1)
+                srcWidth = step
+                let s = (Double(i) - 0.5) / Double(n)       // 0 near the flat part … 1 at the spine
+                tilt = maxTilt * pow(s, 1.6)
+            }
+            let shown = srcWidth * CGFloat(cos(tilt))
+            // Strips also sink slightly toward the spine, like paper falling into the fold.
+            let sink = CGFloat(sin(tilt)) * h * 0.012
+            let frameX = leftPage ? x : w - x - shown
+            let srcX = leftPage ? srcStart : w - srcStart - srcWidth
+            img.frame = CGRect(x: frameX, y: sink, width: shown + 0.5, height: h - sink * 2)
+            img.contentsRect = CGRect(x: srcX / w, y: 0, width: srcWidth / w, height: 1)
+            shade.frame = img.bounds
+            shade.opacity = Float(min(0.75, sin(tilt) * (theme.isDark ? 0.8 : 0.55)))
+            x += shown
+        }
+        // The deep crease where the page disappears into the spine.
+        let gap = w - x
+        let edge = UIColor.black.withAlphaComponent(min(0.85, 0.35 + Double(bend) * 0.5)).cgColor
+        let clear = UIColor.black.withAlphaComponent(0).cgColor
+        crevice.frame = leftPage ? CGRect(x: x - 6, y: 0, width: gap + 6, height: h) : CGRect(x: 0, y: 0, width: gap + 6, height: h)
+        crevice.colors = leftPage ? [clear, edge] : [edge, clear]
+        crevice.zPosition = 10
     }
 
     func applyDecorations() {

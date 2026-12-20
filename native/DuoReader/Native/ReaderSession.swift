@@ -20,6 +20,8 @@ final class ReaderSession: ObservableObject {
     @Published var chapterPageCounts: [Int?] = []
     @Published var leftPageNumber: Int?
     @Published var visibleChapter = 0
+    /// The Duo is half-open and standing (like a laptop): show the listening stand.
+    @Published var standing = false
 
     weak var pages: BookPagesController?
     let narrator = Narrator()
@@ -244,10 +246,18 @@ final class ReaderSession: ObservableObject {
     /// The Duo's hinge moved. Pages bow and darken as it folds and flatten as it opens.
     func hingeMoved(openness: Double, fullyOpen: Bool) {
         hingeOpenness = fullyOpen ? nil : openness
-        pages?.setOpenness(fullyOpen ? 1 : CGFloat(openness))
+        let stand = !fullyOpen && openness > 0.3 && openness < 0.85
+        if stand != standing { withAnimation(.spring(response: 0.45, dampingFraction: 0.85)) { standing = stand } }
+        if !fullyOpen {
+            pages?.setOpenness(CGFloat(openness))
+        } else if !wasFullyOpen {
+            pages?.setOpenness(1)
+        }
         if fullyOpen && !wasFullyOpen {
-            // Settled flat: a soft landing.
+            // Settled flat: a soft landing, and the paper gives a little.
             UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.7)
+            pages?.settleBounce()
+            FoldFeel.shared.settledOpen()
         } else if !fullyOpen && wasFullyOpen {
             UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.4)
             if showControls { withAnimation(.easeOut(duration: 0.2)) { showControls = false } }

@@ -7,6 +7,7 @@ struct LibraryView: View {
     var onOpen: (BookRecord) -> Void
 
     @State private var importing = false
+    @State private var gettingBooks = false
     @State private var confirmRemove: BookRecord?
 
     var body: some View {
@@ -48,6 +49,9 @@ struct LibraryView: View {
         }
         .ignoresSafeArea(edges: .vertical)
         .preferredColorScheme(.dark)
+        .sheet(isPresented: $gettingBooks) {
+            GetBooksView().environmentObject(store)
+        }
         .fileImporter(isPresented: $importing, allowedContentTypes: Self.importTypes, allowsMultipleSelection: true) { result in
             if case .success(let urls) = result { store.importFiles(urls) }
         }
@@ -102,6 +106,22 @@ struct LibraryView: View {
                 .foregroundStyle(DR.cream)
             Spacer()
             Button {
+                gettingBooks = true
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: "books.vertical")
+                        .font(.system(size: 14, weight: .medium))
+                    Text("Free books")
+                        .font(DR.sans(14, weight: .medium))
+                }
+                .foregroundStyle(DR.cream)
+                .padding(.horizontal, 16)
+                .frame(height: 40)
+                .glass(Capsule())
+            }
+            .buttonStyle(PressableStyle())
+            .padding(.trailing, 6)
+            Button {
                 importing = true
             } label: {
                 Image(systemName: "plus")
@@ -119,7 +139,7 @@ struct LibraryView: View {
         Button {
             onOpen(book)
         } label: {
-            Book3D(book: book, height: max(160, height))
+            Book3D(book: book, height: max(160, height), shimmer: true)
                 .id(book.id)
                 .transition(.asymmetric(insertion: .scale(scale: 0.94).combined(with: .opacity), removal: .opacity))
         }

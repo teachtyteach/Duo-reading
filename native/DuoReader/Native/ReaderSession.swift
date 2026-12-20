@@ -22,7 +22,9 @@ final class ReaderSession: ObservableObject {
     @Published var visibleChapter = 0
 
     weak var pages: BookPagesController?
+    let narrator = Narrator()
     var highlightColor: HighlightColor = .gold
+    private var textCache: [Int: String] = [:]
     let pdfOutline: [(title: String, page: Int)]
 
     private var lastTurn = Date()
@@ -45,6 +47,7 @@ final class ReaderSession: ObservableObject {
         self.style = ReaderStyle.load()
         self.pdfOutline = outline
         self.visibleChapter = book.position.chapter
+        narrator.session = self
         store.select(book.id)
         store.update(opened)
     }
@@ -234,7 +237,28 @@ final class ReaderSession: ObservableObject {
         store.saveNow()
     }
 
+    /// The full text of a chapter, exactly as laid out (so positions line up).
+    func chapterText(_ chapter: Int) -> String {
+        if let cached = textCache[chapter] { return cached }
+        let text = pages?.plainText(chapter: chapter)
+            ?? Typesetter(style: style, accent: accent, textHeight: 600).build(chapters[chapter]).text.string
+        textCache[chapter] = text
+        return text
+    }
+
+    /// The narrator moved on to a new paragraph. With the phone folded there are no pages
+    /// to turn, so keep the place here.
+    func narratorReached(chapter: Int, offset: Int) {
+        guard pages == nil else { return }
+        visibleChapter = chapter
+        book.position = ReadingPosition(chapter: chapter, offset: offset)
+        book.progress = progress(for: book.position)
+        book.lastOpened = Date()
+        store.update(book)
+    }
+
     func close() {
+        narrator.stop()
         ReadingClock.add(seconds: min(180, Date().timeIntervalSince(lastTurn)))
         countGeneration += 1
         store.update(book)
@@ -259,7 +283,7 @@ final class ReaderSession: ObservableObject {
         Task.detached(priority: .utility) { [weak self] in
             let setter = Typesetter(style: style, accent: accent, textHeight: size.height)
             for (i, ch) in chapters.enumerated() {
-                let n = ChapterLayout.countPages(text: setter.build(ch), size: size, padToEven: spread)
+                let n = ChapterLayout.countPages(chapter: setter.build(ch), size: size, padToEven: spread)
                 let stillCurrent = await MainActor.run { () -> Bool in
                     guard let self, self.countGeneration == generation, i < self.chapterPageCounts.count else { return false }
                     self.chapterPageCounts[i] = n

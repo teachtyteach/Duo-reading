@@ -74,6 +74,8 @@ final class BookPagesController: UIViewController, UIPageViewControllerDataSourc
         pvc.didMove(toParent: self)
         // Our own taps handle turning, so the edges and the middle behave the same everywhere.
         for g in pvc.gestureRecognizers where g is UITapGestureRecognizer { g.isEnabled = false }
+        // A soft grain under your finger as the page bends.
+        for g in pvc.gestureRecognizers where g is UIPanGestureRecognizer { g.addTarget(self, action: #selector(curlPanned(_:))) }
         pageVC = pvc
 
         show(chapter: keep.0, page: nil, offset: keep.1, direction: .forward, animated: false)
@@ -99,8 +101,8 @@ final class BookPagesController: UIViewController, UIPageViewControllerDataSourc
         guard let session, let geometry, chapter >= 0, chapter < session.chapterCount, !session.isPDF else { return nil }
         if let l = layouts[chapter] { return l }
         let setter = Typesetter(style: session.style, accent: session.accent, textHeight: geometry.textSize.height)
-        let text = setter.build(session.chapters[chapter], highlights: session.highlights(in: chapter))
-        let l = ChapterLayout(text: text, size: geometry.textSize, padToEven: spread)
+        let typeset = setter.build(session.chapters[chapter], highlights: session.highlights(in: chapter))
+        let l = ChapterLayout(chapter: typeset, size: geometry.textSize, padToEven: spread)
         layouts[chapter] = l
         // Keep memory small: drop chapters far away.
         for key in layouts.keys where abs(key - chapter) > 2 {
@@ -135,6 +137,10 @@ final class BookPagesController: UIViewController, UIPageViewControllerDataSourc
         } else if let l = layout(key.chapter), key.page < l.realPageCount {
             vc.container = l.containers[key.page]
             vc.textDelegate = self
+            if key.page == 0 { vc.dropCap = l.dropCap }
+            // Faint ink from the other side of the leaf, as in a real book.
+            let back = spread ? (left ? key.page - 1 : key.page + 1) : -1
+            if back >= 0, back < l.realPageCount { vc.showThrough = pageImage(l, page: back) }
         }
         decorate(vc)
         pageCache[key] = vc
@@ -168,6 +174,70 @@ final class BookPagesController: UIViewController, UIPageViewControllerDataSourc
             vc.bookmarked = false
         }
         vc.applyDecorations()
+    }
+
+    /// The ink of one page as an image (used, mirrored, for show-through).
+    private func pageImage(_ l: ChapterLayout, page: Int) -> UIImage? {
+        guard let geometry else { return nil }
+        let c = l.containers[page]
+        let glyphs = l.manager.glyphRange(for: c)
+        guard glyphs.length > 0 else { return nil }
+        let format = UIGraphicsImageRendererFormat()
+        format.opaque = false
+        format.scale = min(2, UIScreen.main.scale)
+        return UIGraphicsImageRenderer(size: geometry.textSize, format: format).image { _ in
+            l.manager.drawGlyphs(forGlyphRange: glyphs, at: .zero)
+        }
+    }
+
+    private var panHaptic = UIImpactFeedbackGenerator(style: .soft)
+    private var lastHapticX: CGFloat = 0
+
+    @objc private func curlPanned(_ g: UIPanGestureRecognizer) {
+        let x = g.translation(in: view).x
+        switch g.state {
+        case .began:
+            panHaptic.prepare()
+            lastHapticX = 0
+        case .changed:
+            if abs(x - lastHapticX) > 34 {
+                let speed = min(1, abs(g.velocity(in: view).x) / 1800)
+                panHaptic.impactOccurred(intensity: 0.22 + 0.3 * speed)
+                lastHapticX = x
+            }
+        default:
+            break
+        }
+    }
+
+    // MARK: - Narrator
+
+    private var spoken: (chapter: Int, runs: [(NSRange, UIColor)])?
+    private var isTurning = false
+
+    /// Lights up the word being read aloud, and turns the page when the voice gets there.
+    func showSpoken(chapter: Int, range: NSRange?) {
+        if let old = spoken, let l = layouts[old.chapter] {
+            for (r, color) in old.runs where NSMaxRange(r) <= l.storage.length {
+                l.storage.addAttribute(.foregroundColor, value: color, range: r)
+            }
+        }
+        spoken = nil
+        guard let session, let range, let l = layout(chapter), range.length > 0, NSMaxRange(range) <= l.storage.length else { return }
+        var runs: [(NSRange, UIColor)] = []
+        l.storage.enumerateAttribute(.foregroundColor, in: range, options: []) { value, r, _ in
+            let color = value as? UIColor ?? session.style.theme.ink
+            if color.cgColor.alpha > 0.01 { runs.append((r, color)) }   // leave hidden letters hidden
+        }
+        for (r, _) in runs { l.storage.addAttribute(.foregroundColor, value: session.accent, range: r) }
+        spoken = (chapter, runs)
+
+        guard !isTurning, let visible = visibleRange() else { return }
+        if chapter == visible.chapter, range.location >= visible.end {
+            turn(forward: true)
+        } else if chapter != visible.chapter {
+            jump(chapter: chapter, page: nil, offset: range.location)
+        }
     }
 
     func refreshDecorations() {
@@ -216,7 +286,10 @@ final class BookPagesController: UIViewController, UIPageViewControllerDataSourc
 
     func pageViewController(_ pageViewController: UIPageViewController, didFinishAnimating finished: Bool,
                             previousViewControllers: [UIViewController], transitionCompleted completed: Bool) {
-        if completed { landed() }
+        if completed {
+            UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.55)
+            landed()
+        }
     }
 
     // MARK: - Moving
@@ -275,7 +348,9 @@ final class BookPagesController: UIViewController, UIPageViewControllerDataSourc
         let vcs = keys.compactMap { pageController($0) }
         guard vcs.count == keys.count else { return }
         UISelectionFeedbackGenerator().selectionChanged()
+        isTurning = true
         pageVC.setViewControllers(vcs, direction: forward ? .forward : .reverse, animated: true) { [weak self] _ in
+            self?.isTurning = false
             self?.landed()
         }
     }
@@ -420,8 +495,13 @@ final class PageViewController: UIViewController {
     var runningHeadItalic = false
     var folio: String?
     var bookmarked = false
+    var dropCap: PlacedDropCap?
+    var showThrough: UIImage?
 
     private(set) var textView: PageTextView?
+    private let grain = UIView()
+    private let throughView = UIImageView()
+    private let dropCapView = DropCapView()
     private let headLabel = UILabel()
     private let folioLabel = UILabel()
     private let gutter = CAGradientLayer()
@@ -440,7 +520,21 @@ final class PageViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = theme.paper
+        grain.backgroundColor = UIColor(patternImage: Grain.image)
+        grain.isUserInteractionEnabled = false
+        grain.frame = view.bounds
+        grain.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.addSubview(grain)
         view.layer.addSublayer(gutter)
+
+        let textFrame = geometry.textFrame(leftPage: leftPage || !spread)
+        if let showThrough {
+            throughView.image = showThrough
+            throughView.frame = textFrame
+            throughView.transform = CGAffineTransform(scaleX: -1, y: 1)
+            throughView.isUserInteractionEnabled = false
+            view.addSubview(throughView)
+        }
 
         if let container {
             let frame = geometry.textFrame(leftPage: leftPage || !spread)
@@ -457,6 +551,11 @@ final class PageViewController: UIViewController {
             tv.tintColor = theme.isDark ? UIColor(rgb: "#e9c983") : UIColor(rgb: "#2f6b57")
             view.addSubview(tv)
             textView = tv
+            if let dropCap {
+                dropCapView.cap = dropCap
+                dropCapView.frame = textFrame
+                view.addSubview(dropCapView)
+            }
         } else if let pdfPage {
             let pv = PDFPageDrawingView(page: pdfPage)
             let inset: CGFloat = 18
@@ -491,6 +590,8 @@ final class PageViewController: UIViewController {
     func applyDecorations() {
         guard isViewLoaded else { return }
         view.backgroundColor = theme.paper
+        grain.alpha = theme.isDark ? 0.05 : 0.07
+        throughView.alpha = theme.isDark ? 0.05 : 0.045
         let shade = theme.isDark ? UIColor.black.withAlphaComponent(0.45) : UIColor(rgb: "#1c2420").withAlphaComponent(0.11)
         let soft = shade.withAlphaComponent(0)
         gutter.colors = leftPage ? [soft.cgColor, shade.withAlphaComponent(shade.cgColor.alpha * 0.35).cgColor, shade.cgColor]
@@ -518,6 +619,25 @@ final class PageViewController: UIViewController {
         ribbon.color = theme.isDark ? UIColor(rgb: "#b8433c") : UIColor(rgb: "#9e2f2a")
         ribbon.isHidden = !bookmarked
         textView?.tintColor = theme.isDark ? UIColor(rgb: "#e9c983") : UIColor(rgb: "#2f6b57")
+    }
+}
+
+/// Draws a chapter's first letter, three lines tall.
+final class DropCapView: UIView {
+    var cap: PlacedDropCap? { didSet { setNeedsDisplay() } }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isOpaque = false
+        backgroundColor = .clear
+        isUserInteractionEnabled = false
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func draw(_ rect: CGRect) {
+        guard let cap else { return }
+        (cap.letter as NSString).draw(at: cap.origin, withAttributes: [.font: cap.font, .foregroundColor: cap.color])
     }
 }
 

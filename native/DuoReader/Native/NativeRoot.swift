@@ -26,7 +26,7 @@ struct NativeRoot: View {
                     if let session {
                         ReaderScreen(session: session, spread: spread, onClose: closeBook)
                             .transition(.asymmetric(
-                                insertion: .scale(scale: 0.94, anchor: .leading).combined(with: .opacity),
+                                insertion: .opacity,
                                 removal: .opacity.combined(with: .scale(scale: 0.97))))
                             .zIndex(1)
                     }
@@ -37,6 +37,9 @@ struct NativeRoot: View {
                 if isFolded, let session {
                     session.store.update(session.book)
                     session.store.saveNow()
+                } else if !isFolded, session == nil, let book = store.current {
+                    // Unfolding the Duo opens the book you were looking at on the cover.
+                    openBook(book)
                 }
             }
         }
@@ -106,6 +109,7 @@ struct NativeRoot: View {
 struct OuterCoverView: View {
     @EnvironmentObject private var store: LibraryStore
     @State private var selection: String?
+    @State private var settled = false
 
     private var books: [BookRecord] {
         var list = Array(store.sortedByRecent.prefix(12))
@@ -140,9 +144,19 @@ struct OuterCoverView: View {
                 .scrollIndicators(.hidden)
                 .scrollPosition(id: $selection)
                 .ignoresSafeArea(edges: .vertical)
+                // Folding shut: the cover settles down onto the book.
+                .scaleEffect(settled ? 1 : 1.05)
+                .opacity(settled ? 1 : 0.4)
             }
         }
-        .onAppear { selection = store.current?.id ?? books.first?.id }
+        .onAppear {
+            selection = store.current?.id ?? books.first?.id
+            settled = false
+            withAnimation(.spring(response: 0.45, dampingFraction: 0.78)) { settled = true }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                UIImpactFeedbackGenerator(style: .rigid).impactOccurred(intensity: 0.6)
+            }
+        }
         .onChange(of: selection) { _, id in
             if let id, id != store.current?.id {
                 UISelectionFeedbackGenerator().selectionChanged()
@@ -178,6 +192,7 @@ struct FullCover: View {
                         .aspectRatio(contentMode: .fill)
                         .frame(width: geo.size.width, height: geo.size.height)
                         .clipped()
+                        .overlay { Sheen() }
                     // Keep the small text readable on any art.
                     LinearGradient(colors: [.clear, .black.opacity(0.55)], startPoint: .center, endPoint: .bottom)
                     if let whereLine {
@@ -187,7 +202,7 @@ struct FullCover: View {
                             .padding(.bottom, 22)
                     }
                 } else {
-                    GeneratedCover(book: book, footer: whereLine)
+                    ShimmerCover(book: book, footer: whereLine)
                         .frame(width: geo.size.width, height: geo.size.height)
                 }
                 // Spine at the fold side, and a soft sheen like cloth or paper.

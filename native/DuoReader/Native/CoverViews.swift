@@ -1,4 +1,5 @@
 import SwiftUI
+import CoreMotion
 
 // MARK: - Glass
 
@@ -67,8 +68,11 @@ struct GrainOverlay: View {
 struct GeneratedCover: View {
     let book: BookRecord
     var footer: String? = nil
+    var foil: AnyShapeStyle? = nil
 
     var body: some View {
+        let gold = foil ?? AnyShapeStyle(DR.gold)
+        let brass = foil ?? AnyShapeStyle(DR.brass)
         GeometryReader { geo in
             let w = geo.size.width, h = geo.size.height
             let s = w / 268
@@ -79,7 +83,8 @@ struct GeneratedCover: View {
                                         Color(uiColor: cloth.mixed(with: .black, 0.28))],
                                startPoint: .topLeading, endPoint: .bottomTrailing)
                 MotifPattern(symbol: book.motif, cell: max(14, 34 * s))
-                    .foregroundStyle(DR.gold.opacity(0.30))
+                    .foregroundStyle(gold)
+                    .opacity(0.30)
                 GrainOverlay(opacity: 0.22)
 
                 VStack(spacing: 0) {
@@ -90,7 +95,7 @@ struct GeneratedCover: View {
                             Text(book.author.uppercased())
                                 .font(DR.sans(max(5, 8 * s), weight: .medium))
                                 .tracking(2.2 * s)
-                                .foregroundStyle(DR.gold)
+                                .foregroundStyle(gold)
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.5)
                         }
@@ -105,14 +110,14 @@ struct GeneratedCover: View {
                     .padding(.vertical, 16 * s)
                     .frame(maxWidth: .infinity)
                     .background(Color(uiColor: cloth.mixed(with: .black, 0.12)))
-                    .overlay(alignment: .top) { Rectangle().fill(DR.brass).frame(height: max(0.5, 1.2 * s)) }
-                    .overlay(alignment: .bottom) { Rectangle().fill(DR.brass).frame(height: max(0.5, 1.2 * s)) }
+                    .overlay(alignment: .top) { Rectangle().fill(brass).frame(height: max(0.5, 1.2 * s)) }
+                    .overlay(alignment: .bottom) { Rectangle().fill(brass).frame(height: max(0.5, 1.2 * s)) }
                     .padding(.horizontal, 14 * s)
                     Spacer(minLength: 0)
                     if let footer {
                         Text(footer)
                             .font(DR.display(12 * s, italic: true))
-                            .foregroundStyle(DR.gold)
+                            .foregroundStyle(gold)
                             .padding(.horizontal, 12 * s)
                             .padding(.vertical, 6 * s)
                             .background(Color(uiColor: cloth.mixed(with: .black, 0.12)))
@@ -184,10 +189,12 @@ extension BookRecord {
     }
 }
 
-/// The front of a book: its art, or a drawn cloth cover.
+/// The front of a book: its art, or a drawn cloth cover. With `shimmer`, the gold catches
+/// the light as you tilt the phone.
 struct BookCover: View {
     let book: BookRecord
     var footer: String? = nil
+    var shimmer = false
     @EnvironmentObject private var store: LibraryStore
 
     var body: some View {
@@ -195,9 +202,83 @@ struct BookCover: View {
             Image(uiImage: image)
                 .resizable()
                 .aspectRatio(contentMode: .fill)
+                .overlay { if shimmer { Sheen() } }
+        } else if shimmer {
+            ShimmerCover(book: book, footer: footer)
         } else {
             GeneratedCover(book: book, footer: footer)
         }
+    }
+}
+
+/// Follows how the phone is tilted, for light on foil and glossy covers.
+@MainActor
+final class Tilt: ObservableObject {
+    static let shared = Tilt()
+    @Published private(set) var x: Double = 0
+    @Published private(set) var y: Double = 0
+    private let motion = CMMotionManager()
+    private var users = 0
+
+    func start() {
+        users += 1
+        guard users == 1, motion.isDeviceMotionAvailable else { return }
+        motion.deviceMotionUpdateInterval = 1.0 / 30
+        motion.startDeviceMotionUpdates(to: .main) { [weak self] data, _ in
+            guard let data else { return }
+            MainActor.assumeIsolated {
+                self?.x = max(-1, min(1, data.attitude.roll / 0.5))
+                self?.y = max(-1, min(1, (data.attitude.pitch - 0.7) / 0.5))
+            }
+        }
+    }
+
+    func stop() {
+        users = max(0, users - 1)
+        if users == 0 { motion.stopDeviceMotionUpdates() }
+    }
+
+    /// Gold with a bright band that slides as the phone tilts.
+    func foil() -> AnyShapeStyle {
+        let shift = x * 0.55, lift = y * 0.25
+        return AnyShapeStyle(LinearGradient(stops: [
+            .init(color: Color(rgb: "#9c7a3c"), location: 0),
+            .init(color: Color(rgb: "#e9c983"), location: 0.32),
+            .init(color: Color(rgb: "#fff3d0"), location: 0.5),
+            .init(color: Color(rgb: "#e9c983"), location: 0.68),
+            .init(color: Color(rgb: "#9c7a3c"), location: 1)
+        ], startPoint: UnitPoint(x: -0.7 + shift, y: -0.2 + lift), endPoint: UnitPoint(x: 1.7 + shift, y: 1.2 + lift)))
+    }
+}
+
+struct ShimmerCover: View {
+    let book: BookRecord
+    var footer: String? = nil
+    @ObservedObject private var tilt = Tilt.shared
+
+    var body: some View {
+        GeneratedCover(book: book, footer: footer, foil: tilt.foil())
+            .overlay { Sheen(strength: 0.5) }
+            .onAppear { tilt.start() }
+            .onDisappear { tilt.stop() }
+    }
+}
+
+/// A soft glossy band that moves with the tilt of the phone.
+struct Sheen: View {
+    var strength: Double = 1
+    @ObservedObject private var tilt = Tilt.shared
+
+    var body: some View {
+        LinearGradient(stops: [
+            .init(color: .white.opacity(0), location: 0),
+            .init(color: .white.opacity(0.16 * strength), location: 0.5),
+            .init(color: .white.opacity(0), location: 1)
+        ], startPoint: UnitPoint(x: -0.4 + tilt.x * 0.6, y: 0), endPoint: UnitPoint(x: 0.6 + tilt.x * 0.6, y: 1))
+        .blendMode(.softLight)
+        .allowsHitTesting(false)
+        .onAppear { tilt.start() }
+        .onDisappear { tilt.stop() }
     }
 }
 
@@ -205,13 +286,14 @@ struct BookCover: View {
 struct Book3D: View {
     let book: BookRecord
     let height: CGFloat
+    var shimmer = false
 
     var body: some View {
         let w = (height * 0.667).rounded()
         let edge = max(3, (height * 0.022).rounded())
         HStack(spacing: 0) {
             ZStack(alignment: .leading) {
-                BookCover(book: book)
+                BookCover(book: book, shimmer: shimmer)
                     .frame(width: w, height: height)
                     .clipped()
                 // Spine crease.

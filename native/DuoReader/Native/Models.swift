@@ -101,6 +101,8 @@ struct BookRecord: Codable, Identifiable, Hashable {
     var pagesStyleKey: String?
     var pageNumber: Int?
     var finished = false
+    /// Where it was downloaded from, like "gutenberg:2701".
+    var sourceID: String?
 
     var totalCharacters: Int { max(1, chapterWeights.reduce(0, +)) }
 

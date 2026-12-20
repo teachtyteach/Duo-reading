@@ -111,7 +111,9 @@ final class LibraryStore: ObservableObject {
             for url in urls {
                 importMessage = "Adding “\(url.deletingPathExtension().lastPathComponent)”…"
                 do {
-                    added.append(try await importFile(url))
+                    let record = try await importFile(url)
+                    added.append(record)
+                    if !record.hasCover { Task { await fetchCover(for: record.id) } }
                 } catch {
                     importMessage = "\(url.lastPathComponent): \(error.localizedDescription)"
                     try? await Task.sleep(nanoseconds: 2_500_000_000)
@@ -185,6 +187,51 @@ final class LibraryStore: ObservableObject {
         saveNow()
         return record
     }
+
+    /// Finds real cover art on Open Library for a book that came without any.
+    func fetchCover(for id: String) async {
+        guard let book = book(id), !book.hasCover, book.format != .builtin else { return }
+        var parts = URLComponents(string: "https://openlibrary.org/search.json")!
+        var query = [URLQueryItem(name: "title", value: book.title), URLQueryItem(name: "limit", value: "3"),
+                     URLQueryItem(name: "fields", value: "cover_i")]
+        if !book.author.isEmpty { query.append(URLQueryItem(name: "author", value: book.author)) }
+        parts.queryItems = query
+        guard let url = parts.url,
+              let search = try? await URLSession.shared.data(from: url),
+              let json = try? JSONSerialization.jsonObject(with: search.0) as? [String: Any],
+              let docs = json["docs"] as? [[String: Any]],
+              let coverID = docs.compactMap({ $0["cover_i"] as? Int }).first,
+              let imageURL = URL(string: "https://covers.openlibrary.org/b/id/\(coverID)-L.jpg"),
+              let fetched = try? await URLSession.shared.data(from: imageURL),
+              let image = UIImage(data: fetched.0), image.size.width > 60 else { return }
+        let scaled = Self.scaled(image, maxHeight: 1400)
+        guard let jpg = scaled.jpegData(compressionQuality: 0.88), var record = self.book(id) else { return }
+        try? jpg.write(to: coverURL(for: id))
+        coverCache[id] = nil
+        record.hasCover = true
+        record.clothHex = Self.clothColor(from: scaled) ?? record.clothHex
+        update(record)
+        saveNow()
+    }
+
+    /// Downloads a free book and puts it on the shelf.
+    func download(_ remote: URL, title: String, sourceID: String) async throws -> BookRecord {
+        let (temp, response) = try await URLSession.shared.download(from: remote)
+        if let http = response as? HTTPURLResponse, http.statusCode >= 400 { throw ImportError.unreadable }
+        let safe = title.replacingOccurrences(of: "/", with: "-").prefix(80)
+        let dest = FileManager.default.temporaryDirectory.appendingPathComponent("\(safe).epub")
+        try? FileManager.default.removeItem(at: dest)
+        try FileManager.default.moveItem(at: temp, to: dest)
+        defer { try? FileManager.default.removeItem(at: dest) }
+        var record = try await importFile(dest)
+        record.sourceID = sourceID
+        update(record)
+        saveNow()
+        if !record.hasCover { Task { await fetchCover(for: record.id) } }
+        return record
+    }
+
+    func has(sourceID: String) -> Bool { books.contains { $0.sourceID == sourceID } }
 
     // MARK: - Saving
 

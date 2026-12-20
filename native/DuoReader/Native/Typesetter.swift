@@ -40,10 +40,11 @@ struct Typesetter {
 
     private var theme: ReaderTheme { style.theme }
     private var size: CGFloat { CGFloat(style.size) }
-    private var lineHeight: CGFloat { (size * CGFloat(style.spacing)).rounded() }
+    var lineHeight: CGFloat { (size * CGFloat(style.spacing)).rounded() }
 
-    func build(_ chapter: ChapterContent, highlights: [Highlight] = []) -> NSAttributedString {
+    func build(_ chapter: ChapterContent, highlights: [Highlight] = []) -> TypesetChapter {
         let out = NSMutableAttributedString()
+        var dropCap: DropCapSpec?
         let body = style.font.font(size: size)
 
         // Chapter opener: space at the top, a big numeral, the title in italics, a short brass rule.
@@ -91,7 +92,7 @@ struct Typesetter {
                 let p = paragraph(lineHeight: lineHeight, indent: indentFirst ? size * 1.35 : 0)
                 let text = runs(block.runs, size: size, color: theme.ink, paragraph: p)
                 if isFirstParagraph && hasOpener {
-                    raiseInitial(text, paragraph: p)
+                    dropCap = applyDropCap(text, offset: out.length)
                 }
                 text.append(NSAttributedString(string: end, attributes: [.font: body, .paragraphStyle: p]))
                 out.append(text)
@@ -133,7 +134,7 @@ struct Typesetter {
         }
 
         applyHighlights(highlights, to: out)
-        return out
+        return TypesetChapter(text: out, dropCap: dropCap, lineHeight: lineHeight)
     }
 
     func applyHighlights(_ highlights: [Highlight], to text: NSMutableAttributedString) {
@@ -166,7 +167,7 @@ struct Typesetter {
         let out = NSMutableAttributedString()
         for r in runs {
             out.append(NSAttributedString(string: r.text, attributes: [
-                .font: style.font.font(size: size, italic: r.italic, bold: r.bold),
+                .font: Typesetter.features(style.font.font(size: size, italic: r.italic, bold: r.bold), [(21, 0)]),
                 .foregroundColor: color,
                 .paragraphStyle: paragraph
             ]))
@@ -174,19 +175,42 @@ struct Typesetter {
         return out
     }
 
-    /// A tall first letter in the book's color, like a printed chapter.
-    private func raiseInitial(_ text: NSMutableAttributedString, paragraph: NSMutableParagraphStyle) {
+    /// Hides the first letter (it's drawn separately, three lines tall) and sets the
+    /// first few words in small capitals, the way printed chapters begin.
+    private func applyDropCap(_ text: NSMutableAttributedString, offset: Int) -> DropCapSpec? {
         let s = text.string as NSString
-        guard s.length > 1 else { return }
-        var length = 1
-        let first = s.substring(to: 1)
-        if "“\"‘'(".contains(first), s.length > 2 { length = 2 }
-        let initialFont = DR.uiDisplay(size * 2.5)
-        // Let this paragraph's first line grow to fit the big letter.
-        let p = paragraph.mutableCopy() as! NSMutableParagraphStyle
-        p.maximumLineHeight = 0
-        text.addAttribute(.paragraphStyle, value: p, range: NSRange(location: 0, length: text.length))
-        text.addAttributes([.font: initialFont, .foregroundColor: accent], range: NSRange(location: 0, length: length))
+        guard s.length > 3 else { return nil }
+        var hidden = 1
+        if "“\"‘'(".contains(s.substring(to: 1)) { hidden = 2 }
+        let letter = s.substring(with: NSRange(location: hidden - 1, length: 1))
+        guard letter.rangeOfCharacter(from: .letters) != nil else { return nil }
+        let invisible = UIFont.systemFont(ofSize: 0.5)
+        text.addAttributes([.font: invisible, .foregroundColor: UIColor.clear], range: NSRange(location: 0, length: hidden))
+
+        // Small capitals to the end of the third word (or the first comma or stop).
+        var end = hidden
+        var words = 0
+        while end < s.length {
+            let ch = s.character(at: end)
+            if ch == 32 { words += 1; if words == 3 { break } }
+            if ch == 44 || ch == 46 || ch == 59 || ch == 58 || ch == 0x2014 || ch == 10 { break }
+            end += 1
+        }
+        if end > hidden {
+            let range = NSRange(location: hidden, length: end - hidden)
+            text.enumerateAttribute(.font, in: range, options: []) { value, r, _ in
+                guard let f = value as? UIFont else { return }
+                text.addAttributes([.font: Typesetter.features(f, [(37, 1)]), .kern: size * 0.04], range: r)
+            }
+        }
+        return DropCapSpec(location: offset, hiddenLength: hidden, letter: letter, color: accent)
+    }
+
+    /// Turns on OpenType features: (type, selector) pairs, e.g. (37, 1) small caps, (21, 0) old-style figures.
+    static func features(_ font: UIFont, _ pairs: [(Int, Int)]) -> UIFont {
+        let settings = pairs.map { [UIFontDescriptor.FeatureKey.type: $0.0, UIFontDescriptor.FeatureKey.selector: $0.1] }
+        let d = font.fontDescriptor.addingAttributes([.featureSettings: settings])
+        return UIFont(descriptor: d, size: font.pointSize)
     }
 
     private func spacer(height: CGFloat) -> NSAttributedString {
@@ -213,40 +237,152 @@ struct Typesetter {
     }
 }
 
+/// A chapter's styled text, plus the big first letter to draw.
+struct TypesetChapter {
+    let text: NSAttributedString
+    let dropCap: DropCapSpec?
+    let lineHeight: CGFloat
+}
+
+struct DropCapSpec {
+    let location: Int
+    let hiddenLength: Int
+    let letter: String
+    let color: UIColor
+}
+
+/// Where the drop cap lands on the chapter's first page.
+struct PlacedDropCap {
+    let letter: String
+    let font: UIFont
+    let color: UIColor
+    /// Top-left point for drawing, in the page's text area.
+    let origin: CGPoint
+}
+
 /// One chapter laid out into pages, with real text views for selecting.
+/// Pages avoid a paragraph's first line stranded at the bottom or its last line alone at
+/// the top, and facing pages end on the same line.
 final class ChapterLayout {
     let storage: NSTextStorage
     let manager = NSLayoutManager()
     private(set) var containers: [NSTextContainer] = []
     private(set) var pageStarts: [Int] = []
+    private(set) var dropCap: PlacedDropCap?
     /// Pages including a blank one at the end, so chapters start on a left page in a spread.
-    let pageCount: Int
+    private(set) var pageCount = 1
 
     var realPageCount: Int { containers.count }
 
-    init(text: NSAttributedString, size: CGSize, padToEven: Bool) {
-        storage = NSTextStorage(attributedString: text)
+    init(chapter: TypesetChapter, size: CGSize, padToEven: Bool) {
+        storage = NSTextStorage(attributedString: chapter.text)
         storage.addLayoutManager(manager)
         manager.allowsNonContiguousLayout = false
-        var guardCount = 0
-        while guardCount < 4000 {
-            guardCount += 1
-            let c = NSTextContainer(size: size)
-            c.lineFragmentPadding = 0
-            manager.addTextContainer(c)
+        let lineHeight = chapter.lineHeight
+        var trimmed: [Int: Int] = [:]
+
+        var i = 0
+        while i < 3000 {
+            if i == containers.count {
+                let c = NSTextContainer(size: size)
+                c.lineFragmentPadding = 0
+                manager.addTextContainer(c)
+                containers.append(c)
+                if i == 0, let spec = chapter.dropCap { placeDropCap(spec, in: c, lineHeight: lineHeight) }
+            }
+            let c = containers[i]
             let glyphs = manager.glyphRange(for: c)
             if glyphs.length == 0 {
-                if !containers.isEmpty { manager.removeTextContainer(at: manager.textContainers.count - 1); break }
-                containers.append(c)
-                pageStarts.append(0)
+                if i > 0 { manager.removeTextContainer(at: i); containers.removeLast() } else { pageStarts.append(0) }
                 break
             }
-            containers.append(c)
+            let isLastPage = NSMaxRange(glyphs) >= manager.numberOfGlyphs
+            let done = trimmed[i, default: 0]
+
+            if !isLastPage && done < 2 && lineCount(glyphs) > 4 {
+                // Facing pages end on the same line: match the left page's trim.
+                if padToEven && i % 2 == 1, trimmed[i - 1, default: 0] > done {
+                    shorten(c, by: lineHeight); trimmed[i] = done + 1; continue
+                }
+                if endsWithOrphan(glyphs) || leavesWidow(glyphs, width: size.width) {
+                    shorten(c, by: lineHeight); trimmed[i] = done + 1; continue
+                }
+            }
             pageStarts.append(manager.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil).location)
-            if NSMaxRange(glyphs) >= manager.numberOfGlyphs { break }
+            if isLastPage { break }
+            i += 1
         }
+        if containers.isEmpty {
+            let c = NSTextContainer(size: size)
+            manager.addTextContainer(c)
+            containers.append(c)
+            pageStarts = [0]
+        }
+        if pageStarts.count > containers.count { pageStarts = Array(pageStarts.prefix(containers.count)) }
         let n = max(1, containers.count)
         pageCount = padToEven && n % 2 == 1 ? n + 1 : n
+    }
+
+    private func shorten(_ c: NSTextContainer, by amount: CGFloat) {
+        c.size = CGSize(width: c.size.width, height: c.size.height - amount)
+    }
+
+    private func lineCount(_ glyphs: NSRange) -> Int {
+        var n = 0
+        manager.enumerateLineFragments(forGlyphRange: glyphs) { _, _, _, _, _ in n += 1 }
+        return n
+    }
+
+    private func lastLine(_ glyphs: NSRange) -> NSRange? {
+        var last: NSRange?
+        manager.enumerateLineFragments(forGlyphRange: glyphs) { _, _, _, range, _ in last = range }
+        return last.map { manager.characterRange(forGlyphRange: $0, actualGlyphRange: nil) }
+    }
+
+    /// The page's last line is a paragraph's first line, and the paragraph goes on.
+    private func endsWithOrphan(_ glyphs: NSRange) -> Bool {
+        guard let line = lastLine(glyphs) else { return false }
+        let text = storage.string as NSString
+        let startsParagraph = line.location == 0 || text.character(at: line.location - 1) == 10
+        let lastChar = NSMaxRange(line) - 1
+        let endsParagraph = lastChar < 0 || lastChar >= text.length || text.character(at: lastChar) == 10
+        return startsParagraph && !endsParagraph
+    }
+
+    /// The rest of the paragraph after this page would be a single line on the next page.
+    private func leavesWidow(_ glyphs: NSRange, width: CGFloat) -> Bool {
+        let chars = manager.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+        let text = storage.string as NSString
+        let start = NSMaxRange(chars)
+        guard start < text.length, start > 0, text.character(at: start - 1) != 10 else { return false }
+        let rest = text.range(of: "\n", options: [], range: NSRange(location: start, length: text.length - start))
+        let end = rest.location == NSNotFound ? text.length : rest.location
+        guard end > start else { return false }
+        let tail = storage.attributedSubstring(from: NSRange(location: start, length: end - start))
+        let oneLine = tail.boundingRect(with: CGSize(width: 10_000, height: 200), options: [.usesLineFragmentOrigin], context: nil).width
+        return oneLine < width * 0.97
+    }
+
+    /// Makes room for a three-line first letter and works out where to draw it.
+    private func placeDropCap(_ spec: DropCapSpec, in c: NSTextContainer, lineHeight: CGFloat) {
+        let first = spec.location + spec.hiddenLength
+        guard first < storage.length else { return }
+        let glyph = manager.glyphIndexForCharacter(at: first)
+        guard manager.textContainer(forGlyphAt: glyph, effectiveRange: nil) === c else { return }
+        let line = manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+        let baseline1 = line.minY + manager.location(forGlyphAt: glyph).y
+        let bodyFont = storage.attribute(.font, at: min(storage.length - 1, first + 4), effectiveRange: nil) as? UIFont
+            ?? UIFont.systemFont(ofSize: 17)
+        let capTop = baseline1 - bodyFont.capHeight
+        let baseline3 = baseline1 + 2 * lineHeight
+        let probe = DR.uiDisplay(100)
+        let ratio = max(0.5, probe.capHeight / probe.pointSize)
+        let font = DR.uiDisplay((baseline3 - capTop) / ratio)
+        let letterWidth = (spec.letter as NSString).size(withAttributes: [.font: font]).width
+        let gap = bodyFont.pointSize * 0.45
+        c.exclusionPaths = [UIBezierPath(rect: CGRect(x: 0, y: line.minY, width: letterWidth + gap, height: lineHeight * 3 - 2))]
+        dropCap = PlacedDropCap(letter: spec.letter, font: font, color: spec.color,
+                                origin: CGPoint(x: -font.pointSize * 0.015, y: baseline3 - font.ascender))
     }
 
     /// The page that holds this character.
@@ -267,22 +403,8 @@ final class ChapterLayout {
         page + 1 < pageStarts.count ? pageStarts[page + 1] : storage.length
     }
 
-    /// Counts pages without keeping anything (used in the background).
-    static func countPages(text: NSAttributedString, size: CGSize, padToEven: Bool) -> Int {
-        let storage = NSTextStorage(attributedString: text)
-        let manager = NSLayoutManager()
-        storage.addLayoutManager(manager)
-        var n = 0
-        while n < 4000 {
-            let c = NSTextContainer(size: size)
-            c.lineFragmentPadding = 0
-            manager.addTextContainer(c)
-            let glyphs = manager.glyphRange(for: c)
-            if glyphs.length == 0 { break }
-            n += 1
-            if NSMaxRange(glyphs) >= manager.numberOfGlyphs { break }
-        }
-        n = max(1, n)
-        return padToEven && n % 2 == 1 ? n + 1 : n
+    /// Counts pages the same way, without keeping anything (used in the background).
+    static func countPages(chapter: TypesetChapter, size: CGSize, padToEven: Bool) -> Int {
+        ChapterLayout(chapter: chapter, size: size, padToEven: padToEven).pageCount
     }
 }

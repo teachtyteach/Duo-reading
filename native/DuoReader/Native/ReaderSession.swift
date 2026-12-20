@@ -22,6 +22,9 @@ final class ReaderSession: ObservableObject {
     @Published var visibleChapter = 0
     /// The Duo is half-open and standing (like a laptop): show the listening stand.
     @Published var standing = false
+    /// Held half-open like a paperback (two pages, one on each half).
+    @Published private(set) var paperback = false
+    private var paperbackPending: DispatchWorkItem?
 
     weak var pages: BookPagesController?
     let narrator = Narrator()
@@ -246,9 +249,13 @@ final class ReaderSession: ObservableObject {
     /// The Duo's hinge moved. Pages bow and darken as it folds and flatten as it opens.
     func hingeMoved(openness: Double, fullyOpen: Bool) {
         hingeOpenness = fullyOpen ? nil : openness
+        updatePaperback(openness: openness, fullyOpen: fullyOpen)
         let stand = !fullyOpen && openness > 0.3 && openness < 0.85
         if stand != standing { withAnimation(.spring(response: 0.45, dampingFraction: 0.85)) { standing = stand } }
-        if !fullyOpen {
+        if paperback, !fullyOpen {
+            // Reading like a paperback: keep the pages clean and squared to the angle.
+            pages?.setPaperback(lean: CGFloat((1 - openness) * .pi / 2))
+        } else if !fullyOpen {
             pages?.setOpenness(CGFloat(openness))
         } else if !wasFullyOpen {
             pages?.setOpenness(1)
@@ -263,6 +270,39 @@ final class ReaderSession: ObservableObject {
             if showControls { withAnimation(.easeOut(duration: 0.2)) { showControls = false } }
         }
         wasFullyOpen = fullyOpen
+    }
+
+    /// Settles into paperback reading after the Duo has been held half-open for a moment,
+    /// and leaves it when opened flat or folded further.
+    private func updatePaperback(openness: Double, fullyOpen: Bool) {
+        let enabled = UserDefaults.standard.object(forKey: "paperbackMode") as? Bool ?? true
+        let spread = pages?.spread ?? false
+        if paperback {
+            if fullyOpen || openness < 0.38 || openness > 0.93 || !enabled || !spread {
+                paperback = false
+                pages?.setPaperback(lean: nil)
+                if !fullyOpen { pages?.setOpenness(CGFloat(openness)) }
+            }
+            return
+        }
+        let inRange = !fullyOpen && openness >= 0.45 && openness <= 0.88 && enabled && spread
+        if inRange {
+            guard paperbackPending == nil else { return }
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.paperbackPending = nil
+                guard let current = self.hingeOpenness, current >= 0.42, current <= 0.9 else { return }
+                self.paperback = true
+                withAnimation(.easeOut(duration: 0.2)) { self.showControls = false }
+                self.pages?.setPaperback(lean: CGFloat((1 - current) * .pi / 2))
+                UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.6)
+            }
+            paperbackPending = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+        } else {
+            paperbackPending?.cancel()
+            paperbackPending = nil
+        }
     }
 
     /// The full text of a chapter, exactly as laid out (so positions line up).

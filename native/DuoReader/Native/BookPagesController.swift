@@ -15,6 +15,8 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
     private var flip: Flip?
     private var displayLink: CADisplayLink?
     private(set) var openness: CGFloat = 1
+    /// Held half-open like a paperback: how far each half leans back from flat (radians), or nil.
+    private(set) var paperbackLean: CGFloat?
     private var opennessLink: CADisplayLink?
     private var opennessAnim: (curve: (Double) -> CGFloat, start: CFTimeInterval, duration: Double, done: (() -> Void)?)?
     private var geometry: PageGeometry?
@@ -256,6 +258,43 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
         }
     }
 
+    // MARK: - Paperback
+
+    /// Reading with the Duo half-open in your hands. The paper stops bending and darkening,
+    /// and each page is drawn tilted toward you so it reads square at that angle: larger at the
+    /// spine (which is farther from your eyes), smaller at the outer edge.
+    func setPaperback(lean: CGFloat?) {
+        paperbackLean = lean
+        if lean != nil { applyOpenness(1) }
+        applyPaperback()
+    }
+
+    private func applyPaperback() {
+        guard flip == nil else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        for (i, vc) in visible.enumerated() {
+            guard let v = vc.view else { continue }
+            guard spread, let lean = paperbackLean, lean > 0.02 else {
+                v.layer.transform = CATransform3DIdentity
+                continue
+            }
+            let a = min(0.5, lean * 0.6)
+            let w = v.bounds.width
+            let leftPage = i == 0
+            // Rotate about the spine edge, then widen to fill the page again.
+            let spine = leftPage ? w / 2 : -w / 2
+            var t = CATransform3DIdentity
+            t.m34 = -1 / 1500
+            t = CATransform3DTranslate(t, spine, 0, 0)
+            t = CATransform3DRotate(t, leftPage ? -a : a, 0, 1, 0)
+            t = CATransform3DScale(t, 1 / cos(a), 1 + a * 0.08, 1)
+            t = CATransform3DTranslate(t, -spine, 0, 0)
+            v.layer.transform = t
+        }
+    }
+
     /// Bends the pages partway and back, to try the fold settings without folding.
     func previewFold() {
         run(duration: 1.8, done: nil) { t in
@@ -292,7 +331,7 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
     }
 
     private func applyOpenness(_ value: CGFloat) {
-        openness = max(0, min(1, value))
+        openness = paperbackLean == nil ? max(0, min(1, value)) : 1
         for vc in pageCache.values { vc.openness = openness }
         for vc in visible { vc.openness = openness }
     }
@@ -367,6 +406,7 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
             vc.dim = 0
         }
         visible = pages
+        applyPaperback()
     }
 
     private func slot(_ index: Int) -> CGRect {
@@ -425,6 +465,7 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
     private func beginFlip(forward: Bool) -> Bool {
         guard flip == nil, let session, !visible.isEmpty else { return false }
         clearSelection()
+        visible.forEach { $0.view.layer.transform = CATransform3DIdentity }
         let b = stage.bounds
         let pageWidth = spread ? b.width - (b.width / 2).rounded(.down) : b.width
         let spineX = spread ? (b.width / 2).rounded(.down) : 0

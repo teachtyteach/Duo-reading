@@ -380,6 +380,7 @@ struct ReaderSettingsSheet: View {
     @ObservedObject var session: ReaderSession
     @State private var size: Double = 17
     @AppStorage("bookSounds") private var bookSounds = true
+    @AppStorage("paperbackMode") private var paperbackMode = true
     @AppStorage("tuneCurve") private var tuneCurve = 1.0
     @AppStorage("tuneShade") private var tuneShade = 1.0
     @AppStorage("tuneHaptics") private var tuneHaptics = 1.0
@@ -479,6 +480,13 @@ struct ReaderSettingsSheet: View {
                 Toggle("Justify text", isOn: $session.style.justify)
                     .font(DR.sans(15))
                     .tint(Color(uiColor: session.accent))
+                Toggle("Paperback mode", isOn: $paperbackMode)
+                    .font(DR.sans(15))
+                    .tint(Color(uiColor: session.accent))
+                Text("Hold the Duo half-open like a paperback: the pages stay clean and square to your eyes.")
+                    .font(DR.sans(12))
+                    .foregroundStyle(.secondary)
+                    .padding(.top, -12)
                 Toggle("Book sounds", isOn: $bookSounds)
                     .font(DR.sans(15))
                     .tint(Color(uiColor: session.accent))

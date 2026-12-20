@@ -62,127 +62,125 @@ struct GrainOverlay: View {
 
 // MARK: - Covers
 
-/// A cloth hardcover drawn for books without cover art.
+/// A clothbound cover for books without art: an all-over foil pattern of the book's own
+/// motif, with the title stamped on a plain band.
 struct GeneratedCover: View {
     let book: BookRecord
     var footer: String? = nil
 
     var body: some View {
         GeometryReader { geo in
-            let w = geo.size.width
+            let w = geo.size.width, h = geo.size.height
             let s = w / 268
-            let parts = Self.titleParts(book.title)
+            let cloth = UIColor(rgb: book.clothHex)
             ZStack {
-                LinearGradient(colors: [Color(uiColor: UIColor(rgb: book.clothHex).mixed(with: .white, 0.08)),
-                                        Color(rgb: book.clothHex),
-                                        Color(uiColor: UIColor(rgb: book.clothHex).mixed(with: .black, 0.3))],
+                LinearGradient(colors: [Color(uiColor: cloth.mixed(with: .white, 0.07)),
+                                        Color(uiColor: cloth),
+                                        Color(uiColor: cloth.mixed(with: .black, 0.28))],
                                startPoint: .topLeading, endPoint: .bottomTrailing)
-                GrainOverlay(opacity: 0.2)
-                Rectangle().strokeBorder(DR.brass, lineWidth: max(0.6, 1.4 * s)).padding(13 * s)
-                Rectangle().strokeBorder(DR.brass.opacity(0.55), lineWidth: max(0.4, 0.7 * s)).padding(19 * s)
+                MotifPattern(symbol: book.motif, cell: max(14, 34 * s))
+                    .foregroundStyle(DR.gold.opacity(0.30))
+                GrainOverlay(opacity: 0.22)
 
                 VStack(spacing: 0) {
-                    if !book.author.isEmpty {
-                        Text(book.author.uppercased())
-                            .font(DR.sans(max(5, 8.5 * s), weight: .medium))
-                            .tracking(2.6 * s)
-                            .foregroundStyle(DR.gold)
-                            .multilineTextAlignment(.center)
-                            .lineLimit(2)
-                            .minimumScaleFactor(0.6)
-                    }
-                    Spacer(minLength: 6 * s)
-                    Emblem(seed: book.id)
-                        .foregroundStyle(DR.gold)
-                        .frame(width: 34 * s, height: 50 * s)
-                    Spacer(minLength: 6 * s)
-                    VStack(spacing: 4 * s) {
-                        if let lead = parts.lead {
-                            Text(lead)
-                                .font(DR.display(19 * s, italic: true))
-                                .lineLimit(2)
+                    Spacer(minLength: 0).frame(height: h * 0.2)
+                    // The stamped band.
+                    VStack(spacing: 9 * s) {
+                        if !book.author.isEmpty {
+                            Text(book.author.uppercased())
+                                .font(DR.sans(max(5, 8 * s), weight: .medium))
+                                .tracking(2.2 * s)
+                                .foregroundStyle(DR.gold)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.5)
                         }
-                        Text(parts.main)
-                            .font(DR.display((parts.main.count > 26 ? 30 : 40) * s))
-                            .lineSpacing(-4 * s)
-                            .lineLimit(4)
+                        Text(book.title)
+                            .font(DR.display((book.title.count > 22 ? 30 : 36) * s))
+                            .foregroundStyle(DR.cream)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(3)
+                            .minimumScaleFactor(0.5)
                     }
-                    .foregroundStyle(DR.cream)
-                    .multilineTextAlignment(.center)
-                    .minimumScaleFactor(0.45)
-                    Spacer(minLength: 8 * s)
+                    .padding(.horizontal, 16 * s)
+                    .padding(.vertical, 16 * s)
+                    .frame(maxWidth: .infinity)
+                    .background(Color(uiColor: cloth.mixed(with: .black, 0.12)))
+                    .overlay(alignment: .top) { Rectangle().fill(DR.brass).frame(height: max(0.5, 1.2 * s)) }
+                    .overlay(alignment: .bottom) { Rectangle().fill(DR.brass).frame(height: max(0.5, 1.2 * s)) }
+                    .padding(.horizontal, 14 * s)
+                    Spacer(minLength: 0)
                     if let footer {
-                        Rectangle().fill(DR.brass).frame(width: 28 * s, height: max(0.5, 1 * s))
                         Text(footer)
-                            .font(DR.display(12.5 * s, italic: true))
+                            .font(DR.display(12 * s, italic: true))
                             .foregroundStyle(DR.gold)
-                            .padding(.top, 9 * s)
+                            .padding(.horizontal, 12 * s)
+                            .padding(.vertical, 6 * s)
+                            .background(Color(uiColor: cloth.mixed(with: .black, 0.12)))
+                            .overlay(Rectangle().stroke(DR.brass.opacity(0.7), lineWidth: max(0.5, 0.8 * s)))
+                            .padding(.bottom, 22 * s)
                     }
                 }
-                .padding(.horizontal, 30 * s)
-                .padding(.top, 38 * s)
-                .padding(.bottom, (footer == nil ? 44 : 34) * s)
             }
+            .frame(width: w, height: h)
         }
-    }
-
-    /// "The Adventures of Sherlock Holmes" → small "The Adventures of" over big "Sherlock Holmes".
-    static func titleParts(_ title: String) -> (lead: String?, main: String) {
-        if let r = title.range(of: " of ", options: .caseInsensitive) {
-            let lead = String(title[..<r.upperBound]).trimmingCharacters(in: .whitespaces)
-            let main = String(title[r.upperBound...]).trimmingCharacters(in: .whitespaces)
-            if lead.split(separator: " ").count <= 4, main.split(separator: " ").count <= 3, !main.isEmpty {
-                return (lead, main)
-            }
-        }
-        return (nil, title)
     }
 }
 
-/// A small brass mark in the middle of a cloth cover.
-struct Emblem: View {
-    let seed: String
+/// The book's motif repeated across the cloth, rows offset like printed wallpaper.
+struct MotifPattern: View {
+    let symbol: String
+    let cell: CGFloat
 
     var body: some View {
-        let kind = seed.unicodeScalars.reduce(0) { ($0 &* 31 &+ Int($1.value)) & 0xffff } % 4
         Canvas { ctx, size in
-            let w = size.width, h = size.height
-            let line = max(1, w * 0.07)
-            switch seed.contains("holmes") ? 0 : kind {
-            case 0: // magnifier
-                let r = w * 0.42
-                ctx.stroke(Path(ellipseIn: CGRect(x: w / 2 - r, y: 0, width: r * 2, height: r * 2)), with: .foreground, lineWidth: line)
-                var handle = Path()
-                handle.move(to: CGPoint(x: w / 2, y: r * 2))
-                handle.addLine(to: CGPoint(x: w / 2, y: h))
-                ctx.stroke(handle, with: .foreground, style: StrokeStyle(lineWidth: line * 1.9, lineCap: .round))
-            case 1: // diamond
-                var p = Path()
-                p.move(to: CGPoint(x: w / 2, y: h * 0.18))
-                p.addLine(to: CGPoint(x: w * 0.9, y: h / 2))
-                p.addLine(to: CGPoint(x: w / 2, y: h * 0.82))
-                p.addLine(to: CGPoint(x: w * 0.1, y: h / 2))
-                p.closeSubpath()
-                ctx.stroke(p, with: .foreground, lineWidth: line)
-                ctx.fill(Path(ellipseIn: CGRect(x: w / 2 - line * 1.4, y: h / 2 - line * 1.4, width: line * 2.8, height: line * 2.8)), with: .foreground)
-            case 2: // star
-                var p = Path()
-                let c = CGPoint(x: w / 2, y: h / 2), R = w * 0.46, r = w * 0.12
-                for i in 0..<8 {
-                    let a = Double(i) * .pi / 4 - .pi / 2
-                    let rr = i % 2 == 0 ? R : r
-                    let pt = CGPoint(x: c.x + CGFloat(cos(a)) * rr, y: c.y + CGFloat(sin(a)) * rr)
-                    if i == 0 { p.move(to: pt) } else { p.addLine(to: pt) }
+            var image = ctx.resolve(Image(systemName: symbol))
+            image.shading = .foreground
+            let glyph = cell * 0.42
+            var row = 0
+            var y = cell * 0.25
+            while y < size.height + cell {
+                var x = row % 2 == 0 ? cell * 0.25 : cell * 0.75
+                while x < size.width + cell {
+                    ctx.draw(image, in: CGRect(x: x - glyph / 2, y: y - glyph / 2, width: glyph, height: glyph))
+                    x += cell
                 }
-                p.closeSubpath()
-                ctx.fill(p, with: .foreground)
-            default: // rings
-                let r = w * 0.4
-                ctx.stroke(Path(ellipseIn: CGRect(x: w / 2 - r, y: h / 2 - r, width: r * 2, height: r * 2)), with: .foreground, lineWidth: line)
-                let r2 = r * 0.55
-                ctx.stroke(Path(ellipseIn: CGRect(x: w / 2 - r2, y: h / 2 - r2, width: r2 * 2, height: r2 * 2)), with: .foreground, lineWidth: line * 0.6)
+                y += cell * 0.62
+                row += 1
             }
         }
+        .allowsHitTesting(false)
+    }
+}
+
+extension BookRecord {
+    /// A symbol that fits the book, for its clothbound cover.
+    var motif: String {
+        let builtins: [String: String] = [
+            "classlib:callwild": "pawprint.fill", "classlib:alice": "hare.fill", "classlib:timemachine": "hourglass",
+            "classlib:oz": "tornado", "classlib:garden": "leaf.fill", "classlib:holmes": "magnifyingglass",
+            "storylib:gift": "gift.fill", "storylib:lastleaf": "leaf.fill", "storylib:reform": "key.fill",
+            "storylib:anthem": "music.note", "storylib:auto": "car.fill", "storylib:hearts": "heart.fill",
+            "storylib:paw": "hand.raised.fill", "storylib:window": "sparkles", "storylib:storyteller": "book.closed.fill",
+            "storylib:camel": "sun.max.fill", "storylib:armadillos": "tortoise.fill", "storylib:cat": "cat.fill"
+        ]
+        if let m = builtins[id] { return m }
+        let t = title.lowercased()
+        let words: [(String, String)] = [
+            ("dog", "pawprint.fill"), ("wolf", "pawprint.fill"), ("cat", "cat.fill"), ("bird", "bird.fill"),
+            ("sea", "water.waves"), ("ocean", "water.waves"), ("whale", "water.waves"), ("river", "water.waves"),
+            ("night", "moon.stars.fill"), ("moon", "moon.stars.fill"), ("dark", "moon.stars.fill"), ("ghost", "moon.stars.fill"),
+            ("dead", "moon.stars.fill"), ("star", "star.fill"), ("sun", "sun.max.fill"), ("fire", "flame.fill"),
+            ("burn", "flame.fill"), ("king", "crown.fill"), ("queen", "crown.fill"), ("prince", "crown.fill"),
+            ("love", "heart.fill"), ("heart", "heart.fill"), ("war", "shield.fill"), ("key", "key.fill"),
+            ("time", "hourglass"), ("garden", "leaf.fill"), ("rose", "leaf.fill"), ("tree", "leaf.fill"),
+            ("murder", "magnifyingglass"), ("mystery", "magnifyingglass"), ("detective", "magnifyingglass")
+        ]
+        for (word, symbol) in words where t.split(whereSeparator: { !$0.isLetter }).contains(Substring(word)) {
+            return symbol
+        }
+        let fallback = ["sparkle", "star.fill", "seal.fill", "diamond.fill", "leaf.fill", "moon.stars.fill"]
+        let n = id.unicodeScalars.reduce(0) { ($0 &* 31 &+ Int($1.value)) & 0xffff }
+        return fallback[n % fallback.count]
     }
 }
 

@@ -105,7 +105,7 @@ struct NativeRoot: View {
 /// The folded Duo: just the cover of the book you're reading. Swipe to pick another book.
 struct OuterCoverView: View {
     @EnvironmentObject private var store: LibraryStore
-    @State private var selection: String = ""
+    @State private var selection: String?
 
     private var books: [BookRecord] {
         var list = Array(store.sortedByRecent.prefix(12))
@@ -125,19 +125,26 @@ struct OuterCoverView: View {
                     Text("Open to add a book").font(DR.sans(14)).foregroundStyle(DR.cream.opacity(0.6))
                 }
             } else {
-                TabView(selection: $selection) {
-                    ForEach(books) { book in
-                        FullCover(book: book)
-                            .tag(book.id)
+                // One cover per page; swipe sideways for the next book.
+                ScrollView(.horizontal) {
+                    LazyHStack(spacing: 0) {
+                        ForEach(books) { book in
+                            FullCover(book: book)
+                                .containerRelativeFrame([.horizontal, .vertical])
+                                .id(book.id)
+                        }
                     }
+                    .scrollTargetLayout()
                 }
-                .tabViewStyle(.page(indexDisplayMode: .never))
+                .scrollTargetBehavior(.paging)
+                .scrollIndicators(.hidden)
+                .scrollPosition(id: $selection)
                 .ignoresSafeArea()
             }
         }
-        .onAppear { selection = store.current?.id ?? books.first?.id ?? "" }
+        .onAppear { selection = store.current?.id ?? books.first?.id }
         .onChange(of: selection) { _, id in
-            if !id.isEmpty, id != store.current?.id {
+            if let id, id != store.current?.id {
                 UISelectionFeedbackGenerator().selectionChanged()
                 store.select(id)
                 store.writeWidgetSnapshot()
@@ -173,17 +180,15 @@ struct FullCover: View {
                         .clipped()
                     // Keep the small text readable on any art.
                     LinearGradient(colors: [.clear, .black.opacity(0.55)], startPoint: .center, endPoint: .bottom)
-                    VStack(spacing: 6) {
-                        if let whereLine {
-                            Text(whereLine).font(DR.display(17, italic: true)).foregroundStyle(DR.gold)
-                        }
-                        hint
+                    if let whereLine {
+                        Text(whereLine)
+                            .font(DR.display(17, italic: true))
+                            .foregroundStyle(DR.gold)
+                            .padding(.bottom, 22)
                     }
-                    .padding(.bottom, 20)
                 } else {
                     GeneratedCover(book: book, footer: whereLine)
                         .frame(width: geo.size.width, height: geo.size.height)
-                    hint.padding(.bottom, 16)
                 }
                 // Spine at the fold side, and a soft sheen like cloth or paper.
                 HStack(spacing: 0) {
@@ -206,15 +211,7 @@ struct FullCover: View {
                 .allowsHitTesting(false)
             }
         }
-        .ignoresSafeArea()
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(book.title). \(whereLine ?? "Not started"). Open the phone to read.")
-    }
-
-    private var hint: some View {
-        Text("OPEN TO READ")
-            .font(DR.sans(10.5, weight: .medium))
-            .tracking(1.6)
-            .foregroundStyle(DR.cream.opacity(0.55))
     }
 }

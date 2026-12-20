@@ -380,6 +380,10 @@ struct ReaderSettingsSheet: View {
     @ObservedObject var session: ReaderSession
     @State private var size: Double = 17
     @AppStorage("bookSounds") private var bookSounds = true
+    @AppStorage("tuneCurve") private var tuneCurve = 1.0
+    @AppStorage("tuneShade") private var tuneShade = 1.0
+    @AppStorage("tuneHaptics") private var tuneHaptics = 1.0
+    @AppStorage("tuneVolume") private var tuneVolume = 1.0
 
     var body: some View {
         ScrollView {
@@ -478,10 +482,59 @@ struct ReaderSettingsSheet: View {
                 Toggle("Book sounds", isOn: $bookSounds)
                     .font(DR.sans(15))
                     .tint(Color(uiColor: session.accent))
+
+                // The fold: how the pages bend, darken, feel and sound as the Duo opens and closes.
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack {
+                        Text("The fold").font(DR.display(22))
+                        Spacer()
+                        Button("Preview") { session.pages?.previewFold() }
+                            .font(DR.sans(14, weight: .semibold))
+                        Button("Reset") {
+                            tuneCurve = 1; tuneShade = 1; tuneHaptics = 1; tuneVolume = 1
+                        }
+                        .font(DR.sans(14))
+                        .padding(.leading, 12)
+                    }
+                    tuneRow("Curve", value: $tuneCurve, range: 0...2, low: "Flat", high: "Deep")
+                    tuneRow("Shadow", value: $tuneShade, range: 0...2, low: "Light", high: "Dark")
+                    tuneRow("Feel", value: $tuneHaptics, range: 0...1.5, low: "Off", high: "Strong")
+                        .onChange(of: tuneHaptics) { _, _ in
+                            UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: CGFloat(min(1, tuneHaptics * 0.6)))
+                        }
+                    tuneRow("Sound", value: $tuneVolume, range: 0...1.5, low: "Quiet", high: "Loud")
+                        .disabled(!bookSounds)
+                        .opacity(bookSounds ? 1 : 0.4)
+                    Text("Fold the Duo partway, or tap Preview, to see the changes.")
+                        .font(DR.sans(12))
+                        .foregroundStyle(.secondary)
+                }
+                .tint(Color(uiColor: session.accent))
             }
             .padding(24)
         }
         .onAppear { size = session.style.size }
+    }
+
+    private func tuneRow(_ title: String, value: Binding<Double>, range: ClosedRange<Double>, low: String, high: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(title).font(DR.sans(14, weight: .medium))
+                Spacer()
+                Text(String(format: "%.0f%%", value.wrappedValue * 100))
+                    .font(DR.sans(12))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+            Slider(value: value, in: range, step: 0.05)
+            HStack {
+                Text(low)
+                Spacer()
+                Text(high)
+            }
+            .font(DR.sans(11))
+            .foregroundStyle(.secondary)
+        }
     }
 
     private func commitSize(_ value: Double) {

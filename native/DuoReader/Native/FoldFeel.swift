@@ -3,6 +3,17 @@ import AVFoundation
 import CoreHaptics
 import UIKit
 
+/// Your settings for the fold, from the Aa panel. 1 is the standard amount.
+enum FoldTuning {
+    private static func value(_ key: String) -> Double {
+        UserDefaults.standard.object(forKey: key) as? Double ?? 1
+    }
+    static var curve: Double { value("tuneCurve") }
+    static var shade: Double { value("tuneShade") }
+    static var haptics: Double { value("tuneHaptics") }
+    static var volume: Double { value("tuneVolume") }
+}
+
 /// What opening and closing the Duo feels and sounds like: a soft paper friction under your
 /// hands while the hinge moves, a settle when it lies flat, a muffled thump when it shuts.
 /// The sounds are made here (no recordings), quiet, and follow the silent switch.
@@ -37,7 +48,8 @@ final class FoldFeel {
         let speed = abs(openness - last) / max(0.008, now.timeIntervalSince(lastTime))
         guard speed > 0.02 else { return }
         startHaptics()
-        let intensity = Float(min(1, speed / 2.4) * 0.6 + 0.06)
+        guard FoldTuning.haptics > 0.01 else { return }
+        let intensity = Float(min(1, (min(1, speed / 2.4) * 0.6 + 0.06) * FoldTuning.haptics))
         let sharpness = Float(0.08 + (1 - openness) * 0.22)
         if friction == nil, let engine = hapticEngine {
             let event = CHHapticEvent(eventType: .hapticContinuous, parameters: [
@@ -71,9 +83,12 @@ final class FoldFeel {
 
     /// The Duo has shut: a book closing.
     func closedShut() {
-        UIImpactFeedbackGenerator(style: .rigid).impactOccurred(intensity: 0.85)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
-            UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.5)
+        let h = CGFloat(min(1.5, FoldTuning.haptics))
+        if h > 0.01 {
+            UIImpactFeedbackGenerator(style: .rigid).impactOccurred(intensity: min(1, 0.85 * h))
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: min(1, 0.5 * h))
+            }
         }
         play("thump", volume: 0.55)
     }
@@ -106,7 +121,7 @@ final class FoldFeel {
         prepareAudio()
         guard audioReady, let buffer = buffers[name] else { return }
         if !audio.isRunning { try? audio.start() }
-        player.volume = volume
+        player.volume = volume * Float(FoldTuning.volume)
         player.scheduleBuffer(buffer, at: nil, options: .interrupts, completionHandler: nil)
         if !player.isPlaying { player.play() }
     }

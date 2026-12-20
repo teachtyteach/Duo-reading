@@ -256,6 +256,13 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
         }
     }
 
+    /// Bends the pages partway and back, to try the fold settings without folding.
+    func previewFold() {
+        run(duration: 1.8, done: nil) { t in
+            1 - CGFloat(0.6 * sin(t * .pi))
+        }
+    }
+
     /// The paper settling once the Duo lies flat: a small give, then still.
     func settleBounce() {
         run(duration: 0.7, done: nil) { t in
@@ -895,7 +902,7 @@ final class PageViewController: UIViewController {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
-        let bend = max(0, min(1, 1 - openness))
+        let bend = max(0, min(1, 1 - openness)) * CGFloat(min(2, FoldTuning.shade))
         foldShade.frame = view.bounds
         foldShade.isHidden = bend < 0.005
         guard bend >= 0.005 else { return }
@@ -957,8 +964,9 @@ final class PageViewController: UIViewController {
         bendLayer.isHidden = false
 
         let w = b.width, h = b.height
-        let region = w * (0.12 + 0.4 * bend)              // how much of the page curves
-        let maxTilt = Double(bend) * 1.32                  // up to about 75° at the spine
+        let curve = CGFloat(FoldTuning.curve), shadeAmount = FoldTuning.shade
+        let region = min(w * 0.85, w * (0.12 + 0.4 * bend) * curve)   // how much of the page curves
+        let maxTilt = min(1.5, Double(bend) * 1.32 * Double(curve))  // up to about 75° at the spine
         let flat = w - region
         let n = bendStrips.count - 1                       // strip 0 is the flat part
         var x: CGFloat = 0
@@ -983,12 +991,12 @@ final class PageViewController: UIViewController {
             img.frame = CGRect(x: frameX, y: sink, width: shown + 0.5, height: h - sink * 2)
             img.contentsRect = CGRect(x: srcX / w, y: 0, width: srcWidth / w, height: 1)
             shade.frame = img.bounds
-            shade.opacity = Float(min(0.75, sin(tilt) * (theme.isDark ? 0.8 : 0.55)))
+            shade.opacity = Float(min(0.85, sin(tilt) * (theme.isDark ? 0.8 : 0.55) * shadeAmount))
             x += shown
         }
         // The deep crease where the page disappears into the spine.
         let gap = w - x
-        let edge = UIColor.black.withAlphaComponent(min(0.85, 0.35 + Double(bend) * 0.5)).cgColor
+        let edge = UIColor.black.withAlphaComponent(min(0.9, (0.35 + Double(bend) * 0.5) * shadeAmount)).cgColor
         let clear = UIColor.black.withAlphaComponent(0).cgColor
         crevice.frame = leftPage ? CGRect(x: x - 6, y: 0, width: gap + 6, height: h) : CGRect(x: 0, y: 0, width: gap + 6, height: h)
         crevice.colors = leftPage ? [clear, edge] : [edge, clear]

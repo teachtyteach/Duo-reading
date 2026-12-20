@@ -483,7 +483,7 @@ struct ReaderSettingsSheet: View {
                 Toggle("Paperback mode", isOn: $paperbackMode)
                     .font(DR.sans(15))
                     .tint(Color(uiColor: session.accent))
-                Text("Hold the Duo half-open like a paperback: the pages stay clean and square to your eyes.")
+                Text("Hold the Duo half-open like a paperback: the pages stay flat and clean, with no bend or shadow.")
                     .font(DR.sans(12))
                     .foregroundStyle(.secondary)
                     .padding(.top, -12)

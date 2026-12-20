@@ -269,30 +269,9 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
         applyPaperback()
     }
 
+    /// Pages lie flat and square in paperback mode (no tilt or warp, which read as broken).
     private func applyPaperback() {
-        guard flip == nil else { return }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        defer { CATransaction.commit() }
-        for (i, vc) in visible.enumerated() {
-            guard let v = vc.view else { continue }
-            guard spread, let lean = paperbackLean, lean > 0.02 else {
-                v.layer.transform = CATransform3DIdentity
-                continue
-            }
-            let a = min(0.5, lean * 0.6)
-            let w = v.bounds.width
-            let leftPage = i == 0
-            // Rotate about the spine edge, then widen to fill the page again.
-            let spine = leftPage ? w / 2 : -w / 2
-            var t = CATransform3DIdentity
-            t.m34 = -1 / 1500
-            t = CATransform3DTranslate(t, spine, 0, 0)
-            t = CATransform3DRotate(t, leftPage ? -a : a, 0, 1, 0)
-            t = CATransform3DScale(t, 1 / cos(a), 1 + a * 0.08, 1)
-            t = CATransform3DTranslate(t, -spine, 0, 0)
-            v.layer.transform = t
-        }
+        for vc in visible { vc.view.layer.transform = CATransform3DIdentity }
     }
 
     /// Bends the pages partway and back, to try the fold settings without folding.
@@ -947,11 +926,11 @@ final class PageViewController: UIViewController {
         foldShade.frame = view.bounds
         foldShade.isHidden = bend < 0.005
         guard bend >= 0.005 else { return }
-        let deep = UIColor.black.withAlphaComponent(min(0.8, 0.12 + bend * 0.75)).cgColor
-        let mid = UIColor.black.withAlphaComponent(bend * (theme.isDark ? 0.35 : 0.2)).cgColor
-        let soft = UIColor.black.withAlphaComponent(bend * 0.06).cgColor
+        let deep = UIColor.black.withAlphaComponent(min(0.45, 0.05 + bend * 0.3)).cgColor
+        let mid = UIColor.black.withAlphaComponent(bend * (theme.isDark ? 0.18 : 0.1)).cgColor
+        let soft = UIColor.black.withAlphaComponent(bend * 0.03).cgColor
         let edge = UIColor.white.withAlphaComponent(theme.isDark ? 0 : bend * 0.08).cgColor
-        let curve = Double(min(0.7, 0.16 + bend * 0.5))      // how much of the page curves away
+        let curve = Double(min(0.45, 0.12 + bend * 0.25))     // how much of the page is shaded
         if !spread {
             foldShade.colors = [mid, soft, mid]
             foldShade.locations = [0, 0.5, 1]
@@ -989,7 +968,7 @@ final class PageViewController: UIViewController {
             bendSnapshot = image.cgImage
             foldShade.isHidden = false
             bendStrips.forEach { $0.image.removeFromSuperlayer(); $0.shade.removeFromSuperlayer() }
-            bendStrips = (0..<29).map { _ -> (image: CALayer, shade: CALayer) in
+            bendStrips = (0..<49).map { _ -> (image: CALayer, shade: CALayer) in
                 let img = CALayer()
                 img.contents = bendSnapshot
                 img.contentsGravity = .resize
@@ -1006,8 +985,8 @@ final class PageViewController: UIViewController {
 
         let w = b.width, h = b.height
         let curve = CGFloat(FoldTuning.curve), shadeAmount = FoldTuning.shade
-        let region = min(w * 0.85, w * (0.12 + 0.4 * bend) * curve)   // how much of the page curves
-        let maxTilt = min(1.5, Double(bend) * 1.32 * Double(curve))  // up to about 75° at the spine
+        let region = min(w * 0.4, w * (0.08 + 0.22 * bend) * curve)   // only the strip near the spine curves
+        let maxTilt = min(1.0, Double(bend) * 0.9 * Double(curve))    // up to about 50° at the spine
         let flat = w - region
         let n = bendStrips.count - 1                       // strip 0 is the flat part
         var x: CGFloat = 0
@@ -1022,24 +1001,22 @@ final class PageViewController: UIViewController {
                 srcStart = flat + step * CGFloat(i - 1)
                 srcWidth = step
                 let s = (Double(i) - 0.5) / Double(n)       // 0 near the flat part … 1 at the spine
-                tilt = maxTilt * pow(s, 1.6)
+                tilt = maxTilt * s * s
             }
             let shown = srcWidth * CGFloat(cos(tilt))
-            // Strips also sink slightly toward the spine, like paper falling into the fold.
-            let sink = CGFloat(sin(tilt)) * h * 0.012
             let frameX = leftPage ? x : w - x - shown
             let srcX = leftPage ? srcStart : w - srcStart - srcWidth
-            img.frame = CGRect(x: frameX, y: sink, width: shown + 0.5, height: h - sink * 2)
+            img.frame = CGRect(x: frameX, y: 0, width: shown + 0.5, height: h)
             img.contentsRect = CGRect(x: srcX / w, y: 0, width: srcWidth / w, height: 1)
             shade.frame = img.bounds
-            shade.opacity = Float(min(0.85, sin(tilt) * (theme.isDark ? 0.8 : 0.55) * shadeAmount))
+            shade.opacity = Float(min(0.5, sin(tilt) * (theme.isDark ? 0.45 : 0.32) * shadeAmount))
             x += shown
         }
         // The deep crease where the page disappears into the spine.
         let gap = w - x
-        let edge = UIColor.black.withAlphaComponent(min(0.9, (0.35 + Double(bend) * 0.5) * shadeAmount)).cgColor
+        let edge = UIColor.black.withAlphaComponent(min(0.45, (0.12 + Double(bend) * 0.3) * shadeAmount)).cgColor
         let clear = UIColor.black.withAlphaComponent(0).cgColor
-        crevice.frame = leftPage ? CGRect(x: x - 6, y: 0, width: gap + 6, height: h) : CGRect(x: 0, y: 0, width: gap + 6, height: h)
+        crevice.frame = leftPage ? CGRect(x: x - 2, y: 0, width: gap + 2, height: h) : CGRect(x: 0, y: 0, width: gap + 2, height: h)
         crevice.colors = leftPage ? [clear, edge] : [edge, clear]
         crevice.zPosition = 10
     }
@@ -1048,7 +1025,7 @@ final class PageViewController: UIViewController {
         guard isViewLoaded else { return }
         view.backgroundColor = theme.paper
         grain.alpha = theme.isDark ? 0.05 : 0.07
-        throughView.alpha = theme.isDark ? 0.05 : 0.045
+        throughView.alpha = theme.isDark ? 0.03 : 0.022
         let shade = theme.isDark ? UIColor.black.withAlphaComponent(0.45) : UIColor(rgb: "#1c2420").withAlphaComponent(0.11)
         let soft = shade.withAlphaComponent(0)
         gutter.colors = leftPage ? [soft.cgColor, shade.withAlphaComponent(shade.cgColor.alpha * 0.35).cgColor, shade.cgColor]

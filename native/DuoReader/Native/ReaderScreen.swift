@@ -21,7 +21,7 @@ struct ReaderScreen: View {
                 Color(uiColor: theme.paper).ignoresSafeArea()
                 BookPagesView(session: session, spread: spread)
                     .id(spread)
-                    .ignoresSafeArea()
+                    .ignoresSafeArea(edges: .vertical)
                 if session.showControls {
                     controls(width: geo.size.width)
                         .transition(.opacity)

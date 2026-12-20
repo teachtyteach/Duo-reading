@@ -46,7 +46,7 @@ struct LibraryView: View {
             }
             .animation(.easeInOut(duration: 0.55), value: book?.id)
         }
-        .ignoresSafeArea()
+        .ignoresSafeArea(edges: .vertical)
         .preferredColorScheme(.dark)
         .fileImporter(isPresented: $importing, allowedContentTypes: Self.importTypes, allowsMultipleSelection: true) { result in
             if case .success(let urls) = result { store.importFiles(urls) }

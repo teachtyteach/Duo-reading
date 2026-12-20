@@ -40,7 +40,7 @@ struct NativeRoot: View {
                 }
             }
         }
-        .ignoresSafeArea()
+        .ignoresSafeArea(edges: .vertical)
         .environmentObject(store)
         .onOpenURL { url in
             if url.isFileURL {
@@ -139,7 +139,7 @@ struct OuterCoverView: View {
                 .scrollTargetBehavior(.paging)
                 .scrollIndicators(.hidden)
                 .scrollPosition(id: $selection)
-                .ignoresSafeArea()
+                .ignoresSafeArea(edges: .vertical)
             }
         }
         .onAppear { selection = store.current?.id ?? books.first?.id }

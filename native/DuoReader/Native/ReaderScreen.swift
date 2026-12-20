@@ -7,9 +7,6 @@ struct ReaderScreen: View {
     var onClose: () -> Void
 
     @State private var sheet: ReaderSheet?
-    /// Every time the reader appears (opening a book, or unfolding the Duo) the cover swings open.
-    @State private var opening = true
-    @State private var closing = false
 
     enum ReaderSheet: String, Identifiable {
         case settings, contents
@@ -25,15 +22,9 @@ struct ReaderScreen: View {
                 BookPagesView(session: session, spread: spread)
                     .id(spread)
                     .ignoresSafeArea(edges: .vertical)
-                if session.showControls && !opening {
+                if session.showControls {
                     controls(width: geo.size.width)
                         .transition(.opacity)
-                }
-                if opening {
-                    OpeningCover(book: session.book, spread: spread) { opening = false }
-                }
-                if closing {
-                    ClosingCover(book: session.book, spread: spread) { onClose() }
                 }
             }
         }
@@ -57,9 +48,12 @@ struct ReaderScreen: View {
         VStack {
             HStack(alignment: .top) {
                 Button {
+                    // Closing: the pages bow into the spine as the book shuts, then the library returns.
                     session.narrator.stop()
-                    withAnimation(.easeOut(duration: 0.2)) { session.showControls = false }
-                    closing = true
+                    withAnimation(.easeOut(duration: 0.18)) { session.showControls = false }
+                    UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.6)
+                    session.pages?.animateOpenness(to: 0.35, duration: 0.5)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { onClose() }
                 } label: {
                     HStack(spacing: 9) {
                         RoundedRectangle(cornerRadius: 1.5)
@@ -115,125 +109,6 @@ struct ReaderScreen: View {
         }
         .buttonStyle(PressableStyle())
         .accessibilityLabel(label)
-    }
-}
-
-/// The book opens: the cover swings over on the hinge and lands as the inside of the cover,
-/// then fades to show your page.
-struct OpeningCover: View {
-    let book: BookRecord
-    let spread: Bool
-    var done: () -> Void
-
-    @State private var angle: Double = 0
-    @State private var fade: Double = 1
-
-    var body: some View {
-        GeometryReader { geo in
-            let w = geo.size.width, h = geo.size.height
-            let half = spread ? (w / 2).rounded() : w
-            let g = DR.ground(for: book.clothHex)
-            ZStack(alignment: .topLeading) {
-                if spread {
-                    // The table beside the closed book, until the cover lands on it.
-                    RadialGradient(colors: [g.top, g.mid, g.bottom], center: .trailing, startRadius: 0, endRadius: w * 0.6)
-                        .frame(width: half, height: h)
-                }
-                SwingingCover(book: book, angle: angle)
-                    .frame(width: half, height: h)
-                    .offset(x: spread ? half : 0)
-            }
-            .opacity(fade)
-        }
-        .ignoresSafeArea(edges: .vertical)
-        .allowsHitTesting(false)
-        .onAppear {
-            UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.5)
-            withAnimation(.timingCurve(0.55, 0, 0.25, 1, duration: 1.0).delay(0.15)) { angle = -180 }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.15) {
-                UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.8)
-                withAnimation(.easeOut(duration: 0.45)) { fade = 0 }
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.65) { done() }
-        }
-    }
-}
-
-/// Closing the book: the cover swings back over the pages and shuts.
-struct ClosingCover: View {
-    let book: BookRecord
-    let spread: Bool
-    var done: () -> Void
-
-    @State private var angle: Double = -180
-    @State private var shown: Double = 0
-
-    var body: some View {
-        GeometryReader { geo in
-            let w = geo.size.width, h = geo.size.height
-            let half = spread ? (w / 2).rounded() : w
-            let g = DR.ground(for: book.clothHex)
-            ZStack(alignment: .topLeading) {
-                if spread {
-                    RadialGradient(colors: [g.top, g.mid, g.bottom], center: .trailing, startRadius: 0, endRadius: w * 0.6)
-                        .frame(width: half, height: h)
-                }
-                SwingingCover(book: book, angle: angle)
-                    .frame(width: half, height: h)
-                    .offset(x: spread ? half : 0)
-            }
-            .opacity(shown)
-        }
-        .ignoresSafeArea(edges: .vertical)
-        .allowsHitTesting(false)
-        .onAppear {
-            withAnimation(.easeOut(duration: 0.22)) { shown = 1 }
-            withAnimation(.timingCurve(0.45, 0, 0.3, 1, duration: 0.85).delay(0.18)) { angle = 0 }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.03) {
-                UIImpactFeedbackGenerator(style: .rigid).impactOccurred(intensity: 0.7)
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.15) { done() }
-        }
-    }
-}
-
-/// The cover mid-swing: its front until it stands upright, then the endpaper on its back.
-struct SwingingCover: View, Animatable {
-    let book: BookRecord
-    var angle: Double
-
-    var animatableData: Double {
-        get { angle }
-        set { angle = newValue }
-    }
-
-    var body: some View {
-        let cloth = UIColor(rgb: book.clothHex)
-        let turn = min(1, max(0, -angle / 180))
-        ZStack {
-            if angle > -90 {
-                BookCover(book: book)
-                    .overlay(alignment: .leading) {
-                        LinearGradient(colors: [.black.opacity(0.45), .clear], startPoint: .leading, endPoint: .trailing)
-                            .frame(width: 26)
-                    }
-                    // It darkens as it turns away from the light.
-                    .overlay(Color.black.opacity(turn * 0.7))
-            } else {
-                ZStack {
-                    Color(uiColor: cloth.mixed(with: UIColor(rgb: "#efe6d2"), 0.82))
-                    MotifPattern(symbol: book.motif, cell: 40)
-                        .foregroundStyle(Color(uiColor: cloth))
-                        .opacity(0.12)
-                    GrainOverlay(opacity: 0.18)
-                    Color.black.opacity((1 - turn) * 0.7)
-                }
-                .scaleEffect(x: -1, y: 1)
-            }
-        }
-        .clipped()
-        .rotation3DEffect(.degrees(angle), axis: (x: 0, y: 1, z: 0), anchor: .leading, perspective: 0.45)
-        .shadow(color: .black.opacity(0.4 * sin(turn * .pi)), radius: 30, x: 0, y: 12)
     }
 }
 

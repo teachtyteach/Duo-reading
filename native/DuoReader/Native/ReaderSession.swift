@@ -23,6 +23,10 @@ final class ReaderSession: ObservableObject {
 
     weak var pages: BookPagesController?
     let narrator = Narrator()
+    /// The real hinge, 0 closed … 1 flat, when the Duo reports it. Nil when fully open or unknown.
+    var hingeOpenness: Double?
+    var wantsOpeningAnimation = true
+    private var wasFullyOpen = true
     var highlightColor: HighlightColor = .gold
     private var textCache: [Int: String] = [:]
     let pdfOutline: [(title: String, page: Int)]
@@ -235,6 +239,20 @@ final class ReaderSession: ObservableObject {
         lastTurn = Date()
         store.update(book)
         store.saveNow()
+    }
+
+    /// The Duo's hinge moved. Pages bow and darken as it folds and flatten as it opens.
+    func hingeMoved(openness: Double, fullyOpen: Bool) {
+        hingeOpenness = fullyOpen ? nil : openness
+        pages?.setOpenness(fullyOpen ? 1 : CGFloat(openness))
+        if fullyOpen && !wasFullyOpen {
+            // Settled flat: a soft landing.
+            UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.7)
+        } else if !fullyOpen && wasFullyOpen {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.4)
+            if showControls { withAnimation(.easeOut(duration: 0.2)) { showControls = false } }
+        }
+        wasFullyOpen = fullyOpen
     }
 
     /// The full text of a chapter, exactly as laid out (so positions line up).

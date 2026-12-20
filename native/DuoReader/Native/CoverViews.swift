@@ -69,6 +69,8 @@ struct GeneratedCover: View {
     let book: BookRecord
     var footer: String? = nil
     var foil: AnyShapeStyle? = nil
+    /// Keeps the title clear of anything covering the left edge (like a case).
+    var contentInset: CGFloat = 0
 
     var body: some View {
         let gold = foil ?? AnyShapeStyle(DR.gold)
@@ -113,6 +115,7 @@ struct GeneratedCover: View {
                     .overlay(alignment: .top) { Rectangle().fill(brass).frame(height: max(0.5, 1.2 * s)) }
                     .overlay(alignment: .bottom) { Rectangle().fill(brass).frame(height: max(0.5, 1.2 * s)) }
                     .padding(.horizontal, 14 * s)
+                    .padding(.leading, contentInset)
                     Spacer(minLength: 0)
                     if let footer {
                         Text(footer)
@@ -254,10 +257,11 @@ final class Tilt: ObservableObject {
 struct ShimmerCover: View {
     let book: BookRecord
     var footer: String? = nil
+    var contentInset: CGFloat = 0
     @ObservedObject private var tilt = Tilt.shared
 
     var body: some View {
-        GeneratedCover(book: book, footer: footer, foil: tilt.foil())
+        GeneratedCover(book: book, footer: footer, foil: tilt.foil(), contentInset: contentInset)
             .overlay { Sheen(strength: 0.5) }
             .onAppear { tilt.start() }
             .onDisappear { tilt.stop() }

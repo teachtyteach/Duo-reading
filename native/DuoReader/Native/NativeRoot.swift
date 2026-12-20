@@ -9,6 +9,9 @@ struct NativeRoot: View {
     @StateObject private var store = LibraryStore()
     @State private var session: ReaderSession?
     @State private var openError: String?
+    /// The real hinge: 0 closed … 1 flat. Nil until the Duo reports it.
+    @State private var hinge: Double?
+    @State private var hingeFull = true
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
@@ -37,6 +40,10 @@ struct NativeRoot: View {
                 if isFolded, let session {
                     session.store.update(session.book)
                     session.store.saveNow()
+                } else if !isFolded, let session {
+                    // Back open: if the hinge isn't reporting, ease the pages open again.
+                    session.wantsOpeningAnimation = hinge == nil || hingeFull
+                    session.hingeOpenness = hingeFull ? nil : hinge
                 } else if !isFolded, session == nil, let book = store.current {
                     // Unfolding the Duo opens the book you were looking at on the cover.
                     openBook(book)
@@ -44,6 +51,11 @@ struct NativeRoot: View {
             }
         }
         .environmentObject(store)
+        .modifier(HingeReader { openness, fullyOpen in
+            hinge = openness
+            hingeFull = fullyOpen
+            if let openness { session?.hingeMoved(openness: openness, fullyOpen: fullyOpen) }
+        })
         .onOpenURL { url in
             if url.isFileURL {
                 store.importFiles([url])
@@ -91,6 +103,11 @@ struct NativeRoot: View {
         do {
             let s = try ReaderSession(book: store.book(book.id) ?? book, store: store)
             s.showControls = false
+            if let hinge, !hingeFull {
+                // Opening the Duo right now: the hinge itself turns the pages flat.
+                s.hingeOpenness = hinge
+                s.wantsOpeningAnimation = false
+            }
             UIImpactFeedbackGenerator(style: .soft).impactOccurred()
             withAnimation(.spring(response: 0.5, dampingFraction: 0.88)) { session = s }
         } catch {
@@ -101,6 +118,27 @@ struct NativeRoot: View {
     private func closeBook() {
         session?.close()
         withAnimation(.spring(response: 0.45, dampingFraction: 0.9)) { session = nil }
+    }
+}
+
+/// Reads the Duo's hinge (iOS 27.1 and later): how far open it is, and whether it's flat.
+struct HingeReader: ViewModifier {
+    var update: (Double?, Bool) -> Void
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 27.1, *) {
+            content.onHingeChange { _, new in
+                if let hinge = new.hinge {
+                    let openness = min(1, max(0, hinge.angle.degrees / 180))
+                    update(openness, hinge.status == .fullyOpen)
+                } else {
+                    update(nil, true)
+                }
+            }
+        } else {
+            content
+        }
     }
 }
 
@@ -128,21 +166,27 @@ struct OuterCoverView: View {
                     Text("Open to add a book").font(DR.sans(14)).foregroundStyle(DR.cream.opacity(0.6))
                 }
             } else {
-                // One cover per page; swipe sideways for the next book.
-                ScrollView(.horizontal) {
-                    LazyHStack(spacing: 0) {
-                        ForEach(books) { book in
-                            FullCover(book: book)
-                                .containerRelativeFrame([.horizontal, .vertical])
-                                .id(book.id)
+                // One cover per page, the full width of the screen (art can run under the case);
+                // swipe sideways for the next book.
+                GeometryReader { geo in
+                    let inset = geo.safeAreaInsets
+                    let full = CGSize(width: geo.size.width + inset.leading + inset.trailing,
+                                      height: geo.size.height + inset.top + inset.bottom)
+                    ScrollView(.horizontal) {
+                        LazyHStack(spacing: 0) {
+                            ForEach(books) { book in
+                                FullCover(book: book, leadingInset: inset.leading)
+                                    .frame(width: full.width, height: full.height)
+                                    .id(book.id)
+                            }
                         }
+                        .scrollTargetLayout()
                     }
-                    .scrollTargetLayout()
+                    .scrollTargetBehavior(.paging)
+                    .scrollIndicators(.hidden)
+                    .scrollPosition(id: $selection)
+                    .ignoresSafeArea()
                 }
-                .scrollTargetBehavior(.paging)
-                .scrollIndicators(.hidden)
-                .scrollPosition(id: $selection)
-                .ignoresSafeArea(edges: .vertical)
                 // Folding shut: the cover settles down onto the book.
                 .scaleEffect(settled ? 1 : 1.05)
                 .opacity(settled ? 1 : 0.4)
@@ -171,6 +215,7 @@ struct OuterCoverView: View {
 /// One book's cover filling the outer screen.
 struct FullCover: View {
     let book: BookRecord
+    var leadingInset: CGFloat = 0
     @EnvironmentObject private var store: LibraryStore
 
     private var whereLine: String? {
@@ -201,7 +246,7 @@ struct FullCover: View {
                             .padding(.bottom, 22)
                     }
                 } else {
-                    ShimmerCover(book: book, footer: whereLine)
+                    ShimmerCover(book: book, footer: whereLine, contentInset: leadingInset)
                         .frame(width: geo.size.width, height: geo.size.height)
                 }
                 // Spine at the fold side, and a soft sheen like cloth or paper.

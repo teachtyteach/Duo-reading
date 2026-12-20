@@ -14,6 +14,9 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
     private var pan: UIPanGestureRecognizer?
     private var flip: Flip?
     private var displayLink: CADisplayLink?
+    private(set) var openness: CGFloat = 1
+    private var opennessLink: CADisplayLink?
+    private var opennessAnim: (from: CGFloat, to: CGFloat, start: CFTimeInterval, duration: Double, done: (() -> Void)?)?
     private var geometry: PageGeometry?
     private var layouts: [Int: ChapterLayout] = [:]
     private var pageCache: [PageKey: PageViewController] = [:]
@@ -81,6 +84,18 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
 
         show(chapter: keep.0, page: nil, offset: keep.1)
         if let geometry { session.countAllPages(geometry: geometry, spread: spread) }
+
+        // Opening: the pages start bowed into the spine and settle flat.
+        if session.hingeOpenness == nil && session.wantsOpeningAnimation {
+            session.wantsOpeningAnimation = false
+            applyOpenness(0.45)
+            animateOpenness(to: 1, duration: 0.75) {
+                UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.5)
+            }
+        } else if let hinge = session.hingeOpenness {
+            session.wantsOpeningAnimation = false
+            applyOpenness(CGFloat(hinge))
+        }
     }
 
     /// Settings changed. Pages only need laying out again if the text size or shape changed.
@@ -145,6 +160,7 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
             if back >= 0, back < l.realPageCount { vc.showThrough = pageImage(l, page: back) }
         }
         decorate(vc)
+        vc.openness = openness
         pageCache[key] = vc
         return vc
     }
@@ -219,6 +235,45 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
         } else if chapter != visible.chapter {
             jump(chapter: chapter, page: nil, offset: range.location)
         }
+    }
+
+    // MARK: - The fold
+
+    /// Follows the hinge directly.
+    func setOpenness(_ value: CGFloat) {
+        opennessLink?.invalidate()
+        opennessLink = nil
+        opennessAnim = nil
+        applyOpenness(value)
+    }
+
+    /// Eases the pages open or closed (when the hinge isn't driving it).
+    func animateOpenness(to target: CGFloat, duration: Double, done: (() -> Void)? = nil) {
+        opennessLink?.invalidate()
+        opennessAnim = (openness, target, CACurrentMediaTime(), duration, done)
+        let link = CADisplayLink(target: self, selector: #selector(opennessStep(_:)))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+        link.add(to: .main, forMode: .common)
+        opennessLink = link
+    }
+
+    @objc private func opennessStep(_ link: CADisplayLink) {
+        guard let a = opennessAnim else { link.invalidate(); opennessLink = nil; return }
+        let t = min(1, (CACurrentMediaTime() - a.start) / max(0.01, a.duration))
+        let eased = 1 - pow(1 - t, 3)
+        applyOpenness(a.from + (a.to - a.from) * CGFloat(eased))
+        if t >= 1 {
+            link.invalidate()
+            opennessLink = nil
+            opennessAnim = nil
+            a.done?()
+        }
+    }
+
+    private func applyOpenness(_ value: CGFloat) {
+        openness = max(0, min(1, value))
+        for vc in pageCache.values { vc.openness = openness }
+        for vc in visible { vc.openness = openness }
     }
 
     func refreshDecorations() {
@@ -700,6 +755,9 @@ final class PageViewController: UIViewController {
     var bookmarked = false
     var dropCap: PlacedDropCap?
     var showThrough: UIImage?
+    /// How far the Duo is open: 1 flat, lower as it folds. The paper bows into the spine.
+    var openness: CGFloat = 1 { didSet { applyFold() } }
+    private let foldShade = CAGradientLayer()
     /// Shadow cast by a page turning above this one.
     var dim: CGFloat = 0 { didSet { shadowView.alpha = dim; shadowView.isHidden = dim <= 0.001 } }
     private let shadowView = UIView()
@@ -781,7 +839,11 @@ final class PageViewController: UIViewController {
         shadowView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         shadowView.isHidden = true
         view.addSubview(shadowView)
+        foldShade.startPoint = CGPoint(x: 0, y: 0.5)
+        foldShade.endPoint = CGPoint(x: 1, y: 0.5)
+        view.layer.addSublayer(foldShade)
         applyDecorations()
+        applyFold()
     }
 
     override func viewDidLayoutSubviews() {
@@ -796,7 +858,36 @@ final class PageViewController: UIViewController {
         } else {
             gutter.frame = .zero
         }
+        applyFold()
         ribbon.frame = CGRect(x: spread && leftPage ? 40 : b.width - 58, y: -2, width: 18, height: 64)
+    }
+
+    /// Like a real half-open book: deep shade where the paper curves into the spine,
+    /// a little light on the outer edge, and the whole page dimmer as it closes.
+    func applyFold() {
+        guard isViewLoaded else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        let bend = max(0, min(1, 1 - openness))
+        foldShade.frame = view.bounds
+        foldShade.isHidden = bend < 0.005
+        guard bend >= 0.005 else { return }
+        let deep = UIColor.black.withAlphaComponent(min(0.8, 0.12 + bend * 0.75)).cgColor
+        let mid = UIColor.black.withAlphaComponent(bend * (theme.isDark ? 0.35 : 0.2)).cgColor
+        let soft = UIColor.black.withAlphaComponent(bend * 0.06).cgColor
+        let edge = UIColor.white.withAlphaComponent(theme.isDark ? 0 : bend * 0.08).cgColor
+        let curve = Double(min(0.7, 0.16 + bend * 0.5))      // how much of the page curves away
+        if !spread {
+            foldShade.colors = [mid, soft, mid]
+            foldShade.locations = [0, 0.5, 1]
+        } else if leftPage {
+            foldShade.colors = [edge, soft, mid, deep]
+            foldShade.locations = [0, NSNumber(value: 1 - curve), NSNumber(value: 1 - curve * 0.35), 1]
+        } else {
+            foldShade.colors = [deep, mid, soft, edge]
+            foldShade.locations = [0, NSNumber(value: curve * 0.35), NSNumber(value: curve), 1]
+        }
     }
 
     func applyDecorations() {

@@ -315,13 +315,22 @@ struct FullCover: View {
                         .frame(width: geo.size.width, height: geo.size.height)
                         .clipped()
                         .overlay { Sheen() }
-                    // Keep the small text readable on any art.
-                    LinearGradient(colors: [.clear, .black.opacity(0.55)], startPoint: .center, endPoint: .bottom)
+                    // Real cover art stays untouched; your place sits on a small glass tab.
                     if let whereLine {
-                        Text(whereLine)
-                            .font(DR.display(17, italic: true))
-                            .foregroundStyle(DR.gold)
-                            .padding(.bottom, 22)
+                        HStack(spacing: 8) {
+                            RibbonShape()
+                                .fill(LinearGradient(colors: [Color(rgb: "#8a2427"), Color(rgb: "#b23a36")],
+                                                     startPoint: .leading, endPoint: .trailing))
+                                .frame(width: 9, height: 15)
+                            Text(whereLine)
+                                .font(DR.sans(13, weight: .medium))
+                                .foregroundStyle(.white)
+                        }
+                        .padding(.horizontal, 14)
+                        .frame(height: 34)
+                        .glass(Capsule())
+                        .environment(\.colorScheme, .dark)
+                        .padding(.bottom, 20)
                     }
                 } else {
                     ShimmerCover(book: book, footer: whereLine, contentInset: leadingInset)
@@ -348,7 +357,7 @@ struct FullCover: View {
                 .allowsHitTesting(false)
 
                 // The ribbon marking your page, hanging out of the bottom of the book.
-                if book.progress > 0.001 && !book.finished {
+                if book.progress > 0.001 && !book.finished && store.coverImage(for: book) == nil {
                     SatinRibbon()
                         .frame(width: 24, height: min(150, geo.size.height * 0.2))
                         .position(x: geo.size.width * 0.8, y: geo.size.height - min(150, geo.size.height * 0.2) / 2 + 4)

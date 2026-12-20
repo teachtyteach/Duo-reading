@@ -9,6 +9,7 @@ struct ReaderScreen: View {
     @State private var sheet: ReaderSheet?
     /// Every time the reader appears (opening a book, or unfolding the Duo) the cover swings open.
     @State private var opening = true
+    @State private var closing = false
 
     enum ReaderSheet: String, Identifiable {
         case settings, contents
@@ -31,6 +32,9 @@ struct ReaderScreen: View {
                 if opening {
                     OpeningCover(book: session.book, spread: spread) { opening = false }
                 }
+                if closing {
+                    ClosingCover(book: session.book, spread: spread) { onClose() }
+                }
             }
         }
         .environment(\.colorScheme, theme.isDark ? .dark : .light)
@@ -52,7 +56,11 @@ struct ReaderScreen: View {
     private func controls(width: CGFloat) -> some View {
         VStack {
             HStack(alignment: .top) {
-                Button(action: onClose) {
+                Button {
+                    session.narrator.stop()
+                    withAnimation(.easeOut(duration: 0.2)) { session.showControls = false }
+                    closing = true
+                } label: {
                     HStack(spacing: 9) {
                         RoundedRectangle(cornerRadius: 1.5)
                             .fill(Color(rgb: session.book.clothHex))
@@ -147,6 +155,44 @@ struct OpeningCover: View {
                 withAnimation(.easeOut(duration: 0.45)) { fade = 0 }
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.65) { done() }
+        }
+    }
+}
+
+/// Closing the book: the cover swings back over the pages and shuts.
+struct ClosingCover: View {
+    let book: BookRecord
+    let spread: Bool
+    var done: () -> Void
+
+    @State private var angle: Double = -180
+    @State private var shown: Double = 0
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = geo.size.width, h = geo.size.height
+            let half = spread ? (w / 2).rounded() : w
+            let g = DR.ground(for: book.clothHex)
+            ZStack(alignment: .topLeading) {
+                if spread {
+                    RadialGradient(colors: [g.top, g.mid, g.bottom], center: .trailing, startRadius: 0, endRadius: w * 0.6)
+                        .frame(width: half, height: h)
+                }
+                SwingingCover(book: book, angle: angle)
+                    .frame(width: half, height: h)
+                    .offset(x: spread ? half : 0)
+            }
+            .opacity(shown)
+        }
+        .ignoresSafeArea(edges: .vertical)
+        .allowsHitTesting(false)
+        .onAppear {
+            withAnimation(.easeOut(duration: 0.22)) { shown = 1 }
+            withAnimation(.timingCurve(0.45, 0, 0.3, 1, duration: 0.85).delay(0.18)) { angle = 0 }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.03) {
+                UIImpactFeedbackGenerator(style: .rigid).impactOccurred(intensity: 0.7)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.15) { done() }
         }
     }
 }

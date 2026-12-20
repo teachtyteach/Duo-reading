@@ -2,13 +2,18 @@ import UIKit
 import PDFKit
 import SwiftUI
 
-/// Shows the book as real pages that curl, two at a time when the Duo is open.
-final class BookPagesController: UIViewController, UIPageViewControllerDataSource, UIPageViewControllerDelegate,
-                                 UIGestureRecognizerDelegate, UITextViewDelegate {
+/// Shows the book as real pages, two at a time when the Duo is open. Pages turn on the
+/// spine like paper: they lift, catch the light, and cast a shadow on the page below.
+final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, UITextViewDelegate {
     weak var session: ReaderSession?
     let spread: Bool
 
-    private var pageVC: UIPageViewController?
+    /// The pages lying open right now: [left, right] in a spread, or one page.
+    private var visible: [PageViewController] = []
+    private let stage = UIView()
+    private var pan: UIPanGestureRecognizer?
+    private var flip: Flip?
+    private var displayLink: CADisplayLink?
     private var geometry: PageGeometry?
     private var layouts: [Int: ChapterLayout] = [:]
     private var pageCache: [PageKey: PageViewController] = [:]
@@ -32,6 +37,19 @@ final class BookPagesController: UIViewController, UIPageViewControllerDataSourc
         tap.delegate = self
         tap.cancelsTouchesInView = false
         view.addGestureRecognizer(tap)
+
+        stage.frame = view.bounds
+        stage.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        var perspective = CATransform3DIdentity
+        perspective.m34 = -1 / 2200
+        stage.layer.sublayerTransform = perspective
+        view.addSubview(stage)
+
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(panned(_:)))
+        pan.delegate = self
+        pan.maximumNumberOfTouches = 1
+        view.addGestureRecognizer(pan)
+        self.pan = pan
         session?.pages = self
     }
 
@@ -49,6 +67,7 @@ final class BookPagesController: UIViewController, UIPageViewControllerDataSourc
 
     private func rebuild() {
         guard let session else { return }
+        cancelFlip()
         let keep = currentPosition() ?? (session.book.position.chapter, session.book.position.offset)
         geometry = PageGeometry.make(container: builtSize, spread: spread, margin: session.style.margin,
                                      safeTop: view.safeAreaInsets.top)
@@ -57,28 +76,10 @@ final class BookPagesController: UIViewController, UIPageViewControllerDataSourc
         pageCache = [:]
         view.backgroundColor = session.style.theme.paper
 
-        pageVC?.willMove(toParent: nil)
-        pageVC?.view.removeFromSuperview()
-        pageVC?.removeFromParent()
+        visible.forEach { $0.view.removeFromSuperview() }
+        visible = []
 
-        var options: [UIPageViewController.OptionsKey: Any] = [:]
-        options[.spineLocation] = NSNumber(value: (spread ? UIPageViewController.SpineLocation.mid : .min).rawValue)
-        let pvc = UIPageViewController(transitionStyle: .pageCurl, navigationOrientation: .horizontal, options: options)
-        pvc.isDoubleSided = spread
-        pvc.dataSource = self
-        pvc.delegate = self
-        addChild(pvc)
-        pvc.view.frame = view.bounds
-        pvc.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        view.insertSubview(pvc.view, at: 0)
-        pvc.didMove(toParent: self)
-        // Our own taps handle turning, so the edges and the middle behave the same everywhere.
-        for g in pvc.gestureRecognizers where g is UITapGestureRecognizer { g.isEnabled = false }
-        // A soft grain under your finger as the page bends.
-        for g in pvc.gestureRecognizers where g is UIPanGestureRecognizer { g.addTarget(self, action: #selector(curlPanned(_:))) }
-        pageVC = pvc
-
-        show(chapter: keep.0, page: nil, offset: keep.1, direction: .forward, animated: false)
+        show(chapter: keep.0, page: nil, offset: keep.1)
         if let geometry { session.countAllPages(geometry: geometry, spread: spread) }
     }
 
@@ -90,11 +91,12 @@ final class BookPagesController: UIViewController, UIPageViewControllerDataSourc
             return
         }
         // Colors only: rebuild the text in place.
+        cancelFlip()
         let keep = currentPosition() ?? (session.book.position.chapter, session.book.position.offset)
         layouts = [:]
         pageCache = [:]
         view.backgroundColor = session.style.theme.paper
-        show(chapter: keep.0, page: nil, offset: keep.1, direction: .forward, animated: false)
+        show(chapter: keep.0, page: nil, offset: keep.1)
     }
 
     func layout(_ chapter: Int) -> ChapterLayout? {
@@ -190,30 +192,9 @@ final class BookPagesController: UIViewController, UIPageViewControllerDataSourc
         }
     }
 
-    private var panHaptic = UIImpactFeedbackGenerator(style: .soft)
-    private var lastHapticX: CGFloat = 0
-
-    @objc private func curlPanned(_ g: UIPanGestureRecognizer) {
-        let x = g.translation(in: view).x
-        switch g.state {
-        case .began:
-            panHaptic.prepare()
-            lastHapticX = 0
-        case .changed:
-            if abs(x - lastHapticX) > 34 {
-                let speed = min(1, abs(g.velocity(in: view).x) / 1800)
-                panHaptic.impactOccurred(intensity: 0.22 + 0.3 * speed)
-                lastHapticX = x
-            }
-        default:
-            break
-        }
-    }
-
     // MARK: - Narrator
 
     private var spoken: (chapter: Int, runs: [(NSRange, UIColor)])?
-    private var isTurning = false
 
     /// Lights up the word being read aloud, and turns the page when the voice gets there.
     func showSpoken(chapter: Int, range: NSRange?) {
@@ -269,34 +250,14 @@ final class BookPagesController: UIViewController, UIPageViewControllerDataSourc
         return n > 0 ? PageKey(chapter: key.chapter - 1, page: n - 1) : nil
     }
 
-    func pageViewController(_ pageViewController: UIPageViewController, viewControllerAfter viewController: UIViewController) -> UIViewController? {
-        guard let vc = viewController as? PageViewController, let next = key(after: vc.key) else { return nil }
-        return pageController(next)
-    }
-
-    func pageViewController(_ pageViewController: UIPageViewController, viewControllerBefore viewController: UIViewController) -> UIViewController? {
-        guard let vc = viewController as? PageViewController, let prev = key(before: vc.key) else { return nil }
-        return pageController(prev)
-    }
-
-    func pageViewController(_ pageViewController: UIPageViewController, willTransitionTo pendingViewControllers: [UIViewController]) {
-        clearSelection()
-        UISelectionFeedbackGenerator().selectionChanged()
-    }
-
-    func pageViewController(_ pageViewController: UIPageViewController, didFinishAnimating finished: Bool,
-                            previousViewControllers: [UIViewController], transitionCompleted completed: Bool) {
-        if completed {
-            UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.55)
-            landed()
-        }
-    }
-
     // MARK: - Moving
 
-    /// Shows the spread (or page) that holds a chapter position.
-    private func show(chapter: Int, page: Int?, offset: Int, direction: UIPageViewController.NavigationDirection, animated: Bool) {
-        guard let pageVC, let session else { return }
+    private var isTurning: Bool { flip != nil }
+
+    /// Shows the spread (or page) that holds a chapter position, without animation.
+    private func show(chapter: Int, page: Int?, offset: Int) {
+        guard let session, geometry != nil else { return }
+        cancelFlip()
         let c = min(max(0, chapter), max(0, session.chapterCount - 1))
         var p: Int
         if let page {
@@ -309,49 +270,291 @@ final class BookPagesController: UIViewController, UIPageViewControllerDataSourc
         p = min(max(0, p), max(0, pageCount(c) - 1))
         if spread { p -= p % 2 }
         guard let first = pageController(PageKey(chapter: c, page: p)) else { return }
-        var vcs: [UIViewController] = [first]
+        var pages = [first]
         if spread {
             guard let second = key(after: first.key).flatMap({ pageController($0) }) else { return }
-            vcs.append(second)
+            pages.append(second)
         }
-        pageVC.setViewControllers(vcs, direction: direction, animated: animated) { [weak self] _ in
-            if animated { self?.landed() }
-        }
-        if !animated { landed() }
+        lay(pages)
+        landed()
     }
 
     func jump(chapter: Int, page: Int?, offset: Int) {
-        let current = currentPosition()
-        let forward = current.map { chapter > $0.0 || (chapter == $0.0 && offset >= $0.1) } ?? true
-        show(chapter: chapter, page: page, offset: offset, direction: forward ? .forward : .reverse, animated: false)
+        show(chapter: chapter, page: page, offset: offset)
+    }
+
+    /// Puts pages flat on the table.
+    private func lay(_ pages: [PageViewController]) {
+        for old in visible where !pages.contains(where: { $0 === old }) { old.view.removeFromSuperview() }
+        for (i, vc) in pages.enumerated() {
+            place(vc, in: stage, frame: slot(i))
+            vc.dim = 0
+        }
+        visible = pages
+    }
+
+    private func slot(_ index: Int) -> CGRect {
+        let b = stage.bounds
+        guard spread else { return b }
+        let half = (b.width / 2).rounded(.down)
+        return index == 0 ? CGRect(x: 0, y: 0, width: half, height: b.height)
+                          : CGRect(x: half, y: 0, width: b.width - half, height: b.height)
+    }
+
+    private func place(_ vc: PageViewController, in parent: UIView, frame: CGRect, mirrored: Bool = false) {
+        let v = vc.view!
+        if v.superview !== parent {
+            v.removeFromSuperview()
+            parent.addSubview(v)
+        }
+        v.transform = .identity
+        v.frame = frame
+        if mirrored { v.transform = CGAffineTransform(scaleX: -1, y: 1) }
+        v.isHidden = false
+    }
+
+    // MARK: - Turning a page
+
+    /// One leaf being turned. `progress` 0 = lying on the right, 1 = lying on the left.
+    private final class Flip {
+        let forward: Bool
+        let leaf: UIView
+        let front: PageViewController
+        let back: PageViewController?
+        let blankBack: UIView
+        let frontShade = UIView()
+        let backShade = UIView()
+        let sheen = CAGradientLayer()
+        let target: [PageViewController]
+        let original: [PageViewController]
+        var progress: CGFloat
+        var goal: CGFloat?
+        var lastTick: CGFloat
+
+        init(forward: Bool, leaf: UIView, front: PageViewController, back: PageViewController?, blankBack: UIView,
+             target: [PageViewController], original: [PageViewController], progress: CGFloat) {
+            self.forward = forward
+            self.leaf = leaf
+            self.front = front
+            self.back = back
+            self.blankBack = blankBack
+            self.target = target
+            self.original = original
+            self.progress = progress
+            self.lastTick = progress
+        }
+    }
+
+    /// Sets up a turn: the leaf, and the pages that will show underneath.
+    private func beginFlip(forward: Bool) -> Bool {
+        guard flip == nil, let session, !visible.isEmpty else { return false }
+        clearSelection()
+        let b = stage.bounds
+        let pageWidth = spread ? b.width - (b.width / 2).rounded(.down) : b.width
+        let spineX = spread ? (b.width / 2).rounded(.down) : 0
+
+        var front: PageViewController
+        var back: PageViewController?
+        var target: [PageViewController]
+        let original = visible
+
+        if spread {
+            if forward {
+                guard let k1 = key(after: visible[1].key), let nl = pageController(k1),
+                      let k2 = key(after: k1), let nr = pageController(k2) else { return false }
+                front = visible[1]; back = nl; target = [nl, nr]
+                place(nr, in: stage, frame: slot(1))
+                stage.insertSubview(nr.view, belowSubview: visible[1].view)
+            } else {
+                guard let k1 = key(before: visible[0].key), let pr = pageController(k1),
+                      let k2 = key(before: k1), let pl = pageController(k2) else { return false }
+                front = pr; back = visible[0]; target = [pl, pr]
+                place(pl, in: stage, frame: slot(0))
+                stage.insertSubview(pl.view, belowSubview: visible[0].view)
+            }
+        } else {
+            if forward {
+                guard let k = key(after: visible[0].key), let next = pageController(k) else { return false }
+                front = visible[0]; back = nil; target = [next]
+                place(next, in: stage, frame: slot(0))
+                stage.insertSubview(next.view, belowSubview: visible[0].view)
+            } else {
+                guard let k = key(before: visible[0].key), let prev = pageController(k) else { return false }
+                front = prev; back = nil; target = [prev]
+            }
+        }
+
+        // The leaf hinges on the spine.
+        let leaf = UIView()
+        leaf.layer.anchorPoint = CGPoint(x: 0, y: 0.5)
+        leaf.bounds = CGRect(x: 0, y: 0, width: pageWidth, height: b.height)
+        leaf.layer.position = CGPoint(x: spineX, y: b.height / 2)
+        leaf.backgroundColor = .clear
+        stage.addSubview(leaf)
+
+        place(front, in: leaf, frame: leaf.bounds)
+        if let back { place(back, in: leaf, frame: leaf.bounds, mirrored: true) }
+        let blank = UIView(frame: leaf.bounds)
+        blank.backgroundColor = session.style.theme.paper
+        if back == nil { leaf.addSubview(blank) }
+
+        let f = Flip(forward: forward, leaf: leaf, front: front, back: back, blankBack: blank,
+                     target: target, original: original, progress: forward ? 0 : 1)
+        for shade in [f.frontShade, f.backShade] {
+            shade.frame = leaf.bounds
+            shade.backgroundColor = .black
+            shade.isUserInteractionEnabled = false
+            leaf.addSubview(shade)
+        }
+        f.sheen.frame = leaf.bounds
+        f.sheen.startPoint = CGPoint(x: 0, y: 0.5)
+        f.sheen.endPoint = CGPoint(x: 1, y: 0.5)
+        leaf.layer.addSublayer(f.sheen)
+        flip = f
+        render(f)
+        return true
+    }
+
+    /// Draws the leaf at its current angle, with light and shade.
+    private func render(_ f: Flip) {
+        let p = min(1, max(0, f.progress))
+        var t = CATransform3DIdentity
+        t = CATransform3DRotate(t, -p * .pi, 0, 1, 0)
+        f.leaf.layer.transform = t
+
+        let showingBack = p > 0.5
+        f.front.view.isHidden = showingBack
+        f.back?.view.isHidden = !showingBack
+        f.blankBack.isHidden = !showingBack || f.back != nil
+        f.frontShade.isHidden = showingBack
+        f.backShade.isHidden = !showingBack
+
+        // Turning away from the light darkens the face; the page underneath falls into shadow.
+        let lift = showingBack ? (1 - p) * 2 : p * 2          // 0 flat … 1 upright
+        let theme = session?.style.theme ?? ReaderTheme.all[0]
+        let darkness: CGFloat = theme.isDark ? 0.55 : 0.32
+        f.frontShade.alpha = pow(lift, 1.6) * darkness
+        f.backShade.alpha = pow(lift, 1.6) * darkness
+
+        // A soft highlight slides across, like light on a bending sheet.
+        let band = Double(showingBack ? 1 - lift * 0.6 : lift * 0.6)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        f.sheen.colors = [UIColor.white.withAlphaComponent(0).cgColor,
+                          UIColor.white.withAlphaComponent(theme.isDark ? 0.05 : 0.16 * lift).cgColor,
+                          UIColor.white.withAlphaComponent(0).cgColor]
+        let center = NSNumber(value: showingBack ? 1 - band : band)
+        f.sheen.locations = [NSNumber(value: max(0, center.doubleValue - 0.25)), center, NSNumber(value: min(1, center.doubleValue + 0.25))]
+        CATransaction.commit()
+
+        // Shadow on the pages below: on the right while the leaf rises off it,
+        // on the left as it comes down there.
+        let under: CGFloat = theme.isDark ? 0.45 : 0.24
+        for vc in f.target + f.original where vc !== f.front && vc !== f.back {
+            let onLeft = spread && vc.view.frame.minX < 1
+            if onLeft {
+                vc.dim = p > 0.5 ? (p - 0.5) * 2 * under : 0
+            } else {
+                vc.dim = p < 0.5 ? (1 - p * 2) * under : 0
+            }
+        }
+
+        // A soft tick as the page passes upright and every so often while dragging.
+        if abs(p - f.lastTick) > 0.14 {
+            UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.25 + 0.25 * Double(lift))
+            f.lastTick = p
+        }
+    }
+
+    /// Animates the leaf to lie flat on one side.
+    private func settle(_ f: Flip, to goal: CGFloat) {
+        f.goal = goal
+        if displayLink == nil {
+            let link = CADisplayLink(target: self, selector: #selector(step(_:)))
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+            link.add(to: .main, forMode: .common)
+            displayLink = link
+        }
+    }
+
+    @objc private func step(_ link: CADisplayLink) {
+        guard let f = flip, let goal = f.goal else {
+            link.invalidate(); displayLink = nil; return
+        }
+        let dt = CGFloat(max(1.0 / 240, min(1.0 / 30, link.targetTimestamp - link.timestamp)))
+        let distance = goal - f.progress
+        // Eases in from the finger's speed and slows as it lands.
+        let speed = max(abs(distance) * 9, 0.9)
+        let move = min(abs(distance), speed * dt) * (distance < 0 ? -1 : 1)
+        f.progress += move
+        render(f)
+        if abs(goal - f.progress) < 0.001 {
+            f.progress = goal
+            link.invalidate()
+            displayLink = nil
+            finish(f, completed: (goal == 1) == f.forward)
+        }
+    }
+
+    /// The leaf has landed: tidy up and show the new pages flat.
+    private func finish(_ f: Flip, completed: Bool) {
+        let keep = completed ? f.target : f.original
+        let all = f.target + f.original
+        f.leaf.removeFromSuperview()
+        for vc in all where !keep.contains(where: { $0 === vc }) { vc.view.removeFromSuperview() }
+        flip = nil
+        lay(keep)
+        if completed {
+            UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.6)
+            landed()
+        }
+    }
+
+    private func cancelFlip() {
+        guard let f = flip else { return }
+        displayLink?.invalidate()
+        displayLink = nil
+        finish(f, completed: false)
     }
 
     func turn(forward: Bool) {
-        guard let pageVC, let visible = pageVC.viewControllers as? [PageViewController], !visible.isEmpty else { return }
-        clearSelection()
-        var keys: [PageKey] = []
-        if forward {
-            guard let a = key(after: visible.last!.key) else { return bump() }
-            keys = [a]
-            if spread {
-                guard let b = key(after: a) else { return bump() }
-                keys.append(b)
-            }
-        } else {
-            guard let a = key(before: visible.first!.key) else { return bump() }
-            keys = [a]
-            if spread {
-                guard let b = key(before: a) else { return bump() }
-                keys = [b, a]
-            }
+        if let f = flip {
+            // Already turning: hurry it along.
+            settle(f, to: f.forward ? 1 : 0)
+            return
         }
-        let vcs = keys.compactMap { pageController($0) }
-        guard vcs.count == keys.count else { return }
+        guard beginFlip(forward: forward), let f = flip else { return bump() }
         UISelectionFeedbackGenerator().selectionChanged()
-        isTurning = true
-        pageVC.setViewControllers(vcs, direction: forward ? .forward : .reverse, animated: true) { [weak self] _ in
-            self?.isTurning = false
-            self?.landed()
+        settle(f, to: forward ? 1 : 0)
+    }
+
+    @objc private func panned(_ g: UIPanGestureRecognizer) {
+        let width = max(1, spread ? stage.bounds.width / 2 : stage.bounds.width)
+        let tx = g.translation(in: stage).x
+        switch g.state {
+        case .began:
+            guard flip == nil else { return }
+            let forward = g.velocity(in: stage).x < 0
+            if !beginFlip(forward: forward) { bump() }
+        case .changed:
+            guard let f = flip, f.goal == nil else { return }
+            let amount = tx / (width * 1.15)
+            f.progress = f.forward ? min(1, max(0, -amount)) : min(1, max(0, 1 - amount))
+            render(f)
+        case .ended, .cancelled, .failed:
+            guard let f = flip, f.goal == nil else { return }
+            let vx = g.velocity(in: stage).x
+            let done: Bool
+            if g.state != .ended {
+                done = false
+            } else if f.forward {
+                done = f.progress > 0.38 || vx < -450
+            } else {
+                done = f.progress < 0.62 || vx > 450
+            }
+            settle(f, to: done == f.forward ? 1 : 0)
+        default:
+            break
         }
     }
 
@@ -361,7 +564,7 @@ final class BookPagesController: UIViewController, UIPageViewControllerDataSourc
     }
 
     private func landed() {
-        guard let session, let visible = pageVC?.viewControllers as? [PageViewController], let first = visible.first else { return }
+        guard let session, let first = visible.first else { return }
         let key = first.key
         var start = 0, end = 0
         if session.isPDF {
@@ -379,14 +582,14 @@ final class BookPagesController: UIViewController, UIPageViewControllerDataSourc
     }
 
     func currentPosition() -> (Int, Int)? {
-        guard let first = (pageVC?.viewControllers as? [PageViewController])?.first, let session else { return nil }
+        guard let first = visible.first, let session else { return nil }
         if session.isPDF { return (0, first.key.page) }
         guard let l = layouts[first.key.chapter] else { return nil }
         return (first.key.chapter, l.start(of: first.key.page))
     }
 
     func visibleRange() -> (chapter: Int, page: Int, start: Int, end: Int)? {
-        guard let session, let visible = pageVC?.viewControllers as? [PageViewController], let first = visible.first else { return nil }
+        guard let session, let first = visible.first else { return nil }
         if session.isPDF { return (0, first.key.page, first.key.page, first.key.page + visible.count) }
         guard let l = layout(first.key.chapter) else { return nil }
         return (first.key.chapter, first.key.page, l.start(of: first.key.page), l.end(of: visible.last!.key.page))
@@ -426,7 +629,7 @@ final class BookPagesController: UIViewController, UIPageViewControllerDataSourc
     }
 
     private func setCurlEnabled(_ on: Bool) {
-        pageVC?.gestureRecognizers.forEach { if $0 is UIPanGestureRecognizer { $0.isEnabled = on } }
+        pan?.isEnabled = on
     }
 
     // MARK: - Selecting text
@@ -497,6 +700,9 @@ final class PageViewController: UIViewController {
     var bookmarked = false
     var dropCap: PlacedDropCap?
     var showThrough: UIImage?
+    /// Shadow cast by a page turning above this one.
+    var dim: CGFloat = 0 { didSet { shadowView.alpha = dim; shadowView.isHidden = dim <= 0.001 } }
+    private let shadowView = UIView()
 
     private(set) var textView: PageTextView?
     private let grain = UIView()
@@ -569,6 +775,12 @@ final class PageViewController: UIViewController {
         view.addSubview(headLabel)
         view.addSubview(folioLabel)
         view.addSubview(ribbon)
+        shadowView.backgroundColor = .black
+        shadowView.isUserInteractionEnabled = false
+        shadowView.frame = view.bounds
+        shadowView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        shadowView.isHidden = true
+        view.addSubview(shadowView)
         applyDecorations()
     }
 

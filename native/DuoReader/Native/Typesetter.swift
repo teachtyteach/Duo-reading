@@ -48,8 +48,10 @@ struct Typesetter {
         let body = style.font.font(size: size)
 
         // Chapter opener: space at the top, a big numeral, the title in italics, a short brass rule.
+        // Front matter (copyright, contents…) is set plainly instead.
+        let plain = chapter.isFrontMatter
         let showTitle = !chapter.title.isEmpty && !Roman.isNumeralLike(chapter.title)
-        let hasOpener = !chapter.numeral.isEmpty || showTitle
+        let hasOpener = (!chapter.numeral.isEmpty || showTitle) && !plain
         if hasOpener {
             let gap = (textHeight * (chapter.blocks.isEmpty ? 0.34 : 0.11)).rounded()
             out.append(spacer(height: gap))
@@ -81,17 +83,41 @@ struct Typesetter {
             out.append(rule)
         }
 
-        var previous: Block.Kind? = hasOpener ? .heading : nil
+        if plain && showTitle {
+            // A small italic heading for front matter.
+            let titleFont = DR.uiDisplay(size * 1.3, italic: true)
+            let p = paragraph(lineHeight: (titleFont.pointSize * 1.2).rounded(), indent: 0)
+            p.alignment = .natural
+            p.paragraphSpacingBefore = (textHeight * 0.06).rounded()
+            p.paragraphSpacing = lineHeight
+            out.append(NSAttributedString(string: chapter.title + (chapter.blocks.isEmpty ? "" : "\n"), attributes: [
+                .font: titleFont, .foregroundColor: theme.muted, .paragraphStyle: p
+            ]))
+        }
+
+        var previous: Block.Kind? = hasOpener || plain ? .heading : nil
         var isFirstParagraph = true
         for (i, block) in chapter.blocks.enumerated() {
             let last = i == chapter.blocks.count - 1
             let end = last ? "" : "\n"
             switch block.kind {
             case .paragraph:
+                if plain {
+                    // Small, left-aligned, a little space between lines of information.
+                    let p = paragraph(lineHeight: (lineHeight * 0.86).rounded(), indent: 0)
+                    p.alignment = .natural
+                    p.hyphenationFactor = 0
+                    p.paragraphSpacing = (lineHeight * 0.35).rounded()
+                    let text = runs(block.runs, size: size * 0.82, color: theme.ink, paragraph: p)
+                    text.append(NSAttributedString(string: end, attributes: [.font: body, .paragraphStyle: p]))
+                    out.append(text)
+                    break
+                }
                 let indentFirst = !(previous == nil || previous == .heading || previous == .rule || previous == .quote)
                 let p = paragraph(lineHeight: lineHeight, indent: indentFirst ? size * 1.35 : 0)
                 let text = runs(block.runs, size: size, color: theme.ink, paragraph: p)
-                if isFirstParagraph && hasOpener {
+                // A drop cap only for a real opening paragraph, not a line of front matter.
+                if isFirstParagraph && hasOpener && block.plainText.count >= 40 {
                     dropCap = applyDropCap(text, offset: out.length)
                 }
                 text.append(NSAttributedString(string: end, attributes: [.font: body, .paragraphStyle: p]))

@@ -25,6 +25,18 @@ struct ChapterContent: Codable, Hashable {
     var blocks: [Block]
 
     var characterCount: Int { blocks.reduce(0) { $0 + $1.plainText.count } }
+
+    /// Cover, copyright, contents, dedication and the like: set plainly, without a chapter opening.
+    var isFrontMatter: Bool {
+        let t = title.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        let exact: Set<String> = ["cover", "title page", "title", "half title", "copyright", "copyright page",
+                                  "contents", "table of contents", "dedication", "epigraph", "credits",
+                                  "acknowledgments", "acknowledgements", "newsletter", "front matter",
+                                  "about the author", "about the publisher", "a note on the type", "colophon",
+                                  "landmarks", "map", "maps", "imprint"]
+        if exact.contains(t) { return true }
+        return ["also by", "books by", "praise for", "other books by", "about the author", "copyright"].contains { t.hasPrefix($0) }
+    }
 }
 
 /// Where the reader is: a chapter and a character offset inside it.

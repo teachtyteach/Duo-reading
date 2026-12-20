@@ -92,6 +92,9 @@ enum EPUBParser {
             if text < 2 { continue }   // cover pages and blank pages
 
             let tocTitle = tocTitles[item.href]
+            // A cover page carries only the picture (and sometimes a stray line): skip it.
+            let looksLikeCover = (tocTitle ?? "").lowercased() == "cover" || item.href.lowercased().contains("cover")
+            if looksLikeCover && text < 200 { continue }
             // Leading headings become the chapter opener, so take them out of the body.
             var leading: [String] = []
             while let first = blocks.first, first.kind == .heading, leading.count < 2 {

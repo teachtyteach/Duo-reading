@@ -23,9 +23,8 @@ struct NativeRoot: View {
             ZStack {
                 if folded {
                     OuterCoverView()
-                        .transition(.opacity)
                 } else {
-                    LibraryView(onOpen: openBook)
+                    LibraryView(onOpen: { openBook($0) })
                     if let session {
                         ReaderScreen(session: session, spread: spread, onClose: closeBook)
                             .transition(.asymmetric(
@@ -35,19 +34,28 @@ struct NativeRoot: View {
                     }
                 }
             }
-            .animation(.easeInOut(duration: 0.35), value: folded)
+            .onChange(of: store.currentID) { _, id in
+                // Swiped to another cover while folded: have that book ready instead.
+                guard folded, let id, session?.book.id != id, let book = store.book(id) else { return }
+                session?.close()
+                openBook(book, animated: false)
+            }
             .onChange(of: folded) { _, isFolded in
                 if isFolded { FoldFeel.shared.closedShut() }
                 if isFolded, let session {
                     session.store.update(session.book)
                     session.store.saveNow()
+                } else if isFolded, let book = store.current {
+                    // Get the book on the cover ready now, so unfolding shows its pages instantly.
+                    openBook(book, animated: false)
                 } else if !isFolded, let session {
                     // Back open: if the hinge isn't reporting, ease the pages open again.
                     session.wantsOpeningAnimation = hinge == nil || hingeFull
                     session.hingeOpenness = hingeFull ? nil : hinge
                 } else if !isFolded, session == nil, let book = store.current {
-                    // Unfolding the Duo opens the book you were looking at on the cover.
-                    openBook(book)
+                    // Unfolding the Duo opens the book you were looking at on the cover, right away:
+                    // the pages are already there as the screen lights up.
+                    openBook(book, animated: false)
                 }
             }
         }
@@ -104,6 +112,10 @@ struct NativeRoot: View {
     }
 
     private func openBook(_ book: BookRecord) {
+        openBook(book, animated: true)
+    }
+
+    private func openBook(_ book: BookRecord, animated: Bool) {
         do {
             let s = try ReaderSession(book: store.book(book.id) ?? book, store: store)
             s.showControls = false
@@ -112,8 +124,14 @@ struct NativeRoot: View {
                 s.hingeOpenness = hinge
                 s.wantsOpeningAnimation = false
             }
-            UIImpactFeedbackGenerator(style: .soft).impactOccurred()
-            withAnimation(.spring(response: 0.5, dampingFraction: 0.88)) { session = s }
+            if animated {
+                UIImpactFeedbackGenerator(style: .soft).impactOccurred()
+                withAnimation(.spring(response: 0.5, dampingFraction: 0.88)) { session = s }
+            } else {
+                var t = Transaction()
+                t.disablesAnimations = true
+                withTransaction(t) { session = s }
+            }
         } catch {
             openError = error.localizedDescription
         }
@@ -122,6 +140,25 @@ struct NativeRoot: View {
     private func closeBook() {
         session?.close()
         withAnimation(.spring(response: 0.45, dampingFraction: 0.9)) { session = nil }
+    }
+}
+
+/// The shadow of the closing half lifting off the cover, from the spine outward.
+struct LandingShade: View, Animatable {
+    var progress: CGFloat
+
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    var body: some View {
+        LinearGradient(stops: [
+            .init(color: .black.opacity(0.92), location: 0),
+            .init(color: .black.opacity(0.92), location: max(0, progress * 1.6 - 0.6)),
+            .init(color: .black.opacity(0), location: max(0.001, min(1, progress * 1.6)))
+        ], startPoint: .trailing, endPoint: .leading)
+        .opacity(Double(1 - progress))
     }
 }
 
@@ -185,7 +222,7 @@ struct HingeReader: ViewModifier {
 struct OuterCoverView: View {
     @EnvironmentObject private var store: LibraryStore
     @State private var selection: String?
-    @State private var settled = false
+    @State private var landed: CGFloat = 0
 
     private var books: [BookRecord] {
         var list = Array(store.sortedByRecent.prefix(12))
@@ -226,15 +263,20 @@ struct OuterCoverView: View {
                     .scrollPosition(id: $selection)
                     .ignoresSafeArea()
                 }
-                // Folding shut: the cover settles down onto the book.
-                .scaleEffect(settled ? 1 : 1.05)
-                .opacity(settled ? 1 : 0.4)
+                // Folding shut: the cover comes down out of the shadow of the closing half
+                // and settles, the light sweeping across it from the spine.
+                .scaleEffect(1 + 0.03 * (1 - landed))
+                .overlay {
+                    LandingShade(progress: landed)
+                        .ignoresSafeArea()
+                        .allowsHitTesting(false)
+                }
             }
         }
         .onAppear {
             selection = store.current?.id ?? books.first?.id
-            settled = false
-            withAnimation(.spring(response: 0.45, dampingFraction: 0.78)) { settled = true }
+            landed = 0
+            withAnimation(.timingCurve(0.2, 0.7, 0.25, 1, duration: 0.75)) { landed = 1 }
         }
         .onChange(of: selection) { _, id in
             if let id, id != store.current?.id {

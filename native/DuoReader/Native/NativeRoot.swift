@@ -43,7 +43,6 @@ struct NativeRoot: View {
                 }
             }
         }
-        .ignoresSafeArea(edges: .vertical)
         .environmentObject(store)
         .onOpenURL { url in
             if url.isFileURL {

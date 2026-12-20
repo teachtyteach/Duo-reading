@@ -13,41 +13,51 @@ struct LibraryView: View {
     var body: some View {
         GeometryReader { geo in
             let book = store.current
-            let shelfHeight: CGFloat = min(128, geo.size.height * 0.2)
+            // Open flat, the Duo's fold runs top to bottom. Turned upright, it runs across.
+            let portrait = geo.size.height > geo.size.width
+            let shelfHeight: CGFloat = min(128, geo.size.height * 0.16)
             ZStack {
                 background(book?.clothHex ?? "#17463a", size: geo.size)
 
                 // The Duo's hinge, barely there.
                 LinearGradient(colors: [.clear, .black.opacity(0.22), .white.opacity(0.05), .clear],
-                               startPoint: .leading, endPoint: .trailing)
-                    .frame(width: 10)
+                               startPoint: portrait ? .top : .leading, endPoint: portrait ? .bottom : .trailing)
+                    .frame(width: portrait ? geo.size.width + 200 : 10, height: portrait ? 10 : geo.size.height + 200)
                     .position(x: geo.size.width / 2, y: geo.size.height / 2)
                     .allowsHitTesting(false)
 
                 VStack(spacing: 0) {
                     header
                         .padding(.horizontal, 34)
-                        .padding(.top, max(16, geo.safeAreaInsets.top + 6))
+                        .padding(.top, 10)
 
                     if let book {
-                        HStack(spacing: 0) {
-                            hero(book, height: min(geo.size.height - shelfHeight - 150, 380))
-                                .frame(width: geo.size.width / 2)
+                        if portrait {
+                            // Book on the top half, details on the bottom half, shelf below.
+                            hero(book, height: min(geo.size.height * 0.34, 400))
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
                             details(book)
-                                .frame(width: geo.size.width / 2, alignment: .leading)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                                .padding(.top, 34)
+                        } else {
+                            HStack(spacing: 0) {
+                                hero(book, height: min(geo.size.height - shelfHeight - 150, 380))
+                                    .frame(width: geo.size.width / 2)
+                                details(book)
+                                    .frame(width: geo.size.width / 2, alignment: .leading)
+                            }
+                            .frame(maxHeight: .infinity)
                         }
-                        .frame(maxHeight: .infinity)
                     } else {
                         emptyState.frame(maxHeight: .infinity)
                     }
 
                     shelf(height: shelfHeight)
-                        .padding(.bottom, max(18, geo.safeAreaInsets.bottom + 8))
+                        .padding(.bottom, 12)
                 }
             }
             .animation(.easeInOut(duration: 0.55), value: book?.id)
         }
-        .ignoresSafeArea(edges: .vertical)
         .preferredColorScheme(.dark)
         .sheet(isPresented: $gettingBooks) {
             GetBooksView().environmentObject(store)

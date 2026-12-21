@@ -62,6 +62,8 @@ struct NativeRoot: View {
             }
         }
         .environmentObject(store)
+        // Dark around the library; while reading, the reader sets light or dark to match the page.
+        .preferredColorScheme(session == nil ? .dark : nil)
         .modifier(HingeReader { openness, fullyOpen in
             hinge = openness
             hingeFull = fullyOpen

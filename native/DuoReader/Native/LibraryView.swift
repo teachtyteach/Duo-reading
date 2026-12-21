@@ -58,7 +58,7 @@ struct LibraryView: View {
             }
             .animation(.easeInOut(duration: 0.55), value: book?.id)
         }
-        .preferredColorScheme(.dark)
+        .environment(\.colorScheme, .dark)
         .sheet(isPresented: $gettingBooks) {
             GetBooksView().environmentObject(store)
         }

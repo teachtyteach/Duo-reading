@@ -33,17 +33,25 @@ struct ReaderScreen: View {
             }
         }
         .environment(\.colorScheme, theme.isDark ? .dark : .light)
+        .preferredColorScheme(theme.isDark ? .dark : .light)
         .statusBarHidden(!session.showControls)
         .persistentSystemOverlays(.hidden)
         .sheet(item: $sheet) { which in
             switch which {
+            // The panels match the page: paper colors, the book's accent, light or dark with the theme.
             case .settings:
                 ReaderSettingsSheet(session: session)
                     .presentationDetents([.height(430), .large])
                     .presentationDragIndicator(.visible)
+                    .presentationBackground(Color(uiColor: theme.paper))
+                    .preferredColorScheme(theme.isDark ? .dark : .light)
+                    .tint(Color(uiColor: session.accent))
             case .contents:
                 ContentsSheet(session: session) { sheet = nil }
                     .presentationDetents([.large])
+                    .presentationBackground(Color(uiColor: theme.paper))
+                    .preferredColorScheme(theme.isDark ? .dark : .light)
+                    .tint(Color(uiColor: session.accent))
             }
         }
     }
@@ -572,16 +580,23 @@ struct ContentsSheet: View {
                 .padding(.bottom, 8)
 
                 List {
-                    switch tab {
-                    case 1: bookmarks
-                    case 2: highlights
-                    default: contents
+                    Group {
+                        switch tab {
+                        case 1: bookmarks
+                        case 2: highlights
+                        default: contents
+                        }
                     }
+                    .listRowBackground(Color.clear)
+                    .listRowSeparatorTint(Color.primary.opacity(0.08))
                 }
                 .listStyle(.plain)
+                .scrollContentBackground(.hidden)
             }
             .navigationTitle(session.book.title)
             .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(.hidden, for: .navigationBar)
+            .background(Color.clear)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("Done", action: done) }
             }

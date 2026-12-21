@@ -36,9 +36,10 @@ struct NativeRoot: View {
             }
             .onChange(of: store.currentID) { _, id in
                 // Swiped to another cover while folded: have that book ready instead.
-                guard folded, let id, session?.book.id != id, let book = store.book(id) else { return }
+                guard folded, let id, session?.book.id != id, let book = store.book(id),
+                      session?.narrator.isActive != true else { return }   // don't cut off the narrator
                 session?.close()
-                openBook(book, animated: false)
+                openBook(book, animated: false, prepare: true)
             }
             .onChange(of: folded) { _, isFolded in
                 if isFolded { FoldFeel.shared.closedShut() }
@@ -47,8 +48,9 @@ struct NativeRoot: View {
                     session.store.saveNow()
                 } else if isFolded, let book = store.current {
                     // Get the book on the cover ready now, so unfolding shows its pages instantly.
-                    openBook(book, animated: false)
+                    openBook(book, animated: false, prepare: true)
                 } else if !isFolded, let session {
+                    session.markOpened()
                     // Back open: if the hinge isn't reporting, ease the pages open again.
                     session.wantsOpeningAnimation = hinge == nil || hingeFull
                     session.hingeOpenness = hingeFull ? nil : hinge
@@ -115,9 +117,10 @@ struct NativeRoot: View {
         openBook(book, animated: true)
     }
 
-    private func openBook(_ book: BookRecord, animated: Bool) {
+    /// `prepare`: the Duo is folded; get the book ready without counting it as opened.
+    private func openBook(_ book: BookRecord, animated: Bool, prepare: Bool = false) {
         do {
-            let s = try ReaderSession(book: store.book(book.id) ?? book, store: store)
+            let s = try ReaderSession(book: store.book(book.id) ?? book, store: store, markOpened: !prepare)
             s.showControls = false
             if let hinge, !hingeFull {
                 // Opening the Duo right now: the hinge itself turns the pages flat.
@@ -223,14 +226,22 @@ struct OuterCoverView: View {
     @EnvironmentObject private var store: LibraryStore
     @State private var selection: String?
     @State private var landed: CGFloat = 0
+    /// The order of covers is fixed while you swipe, so books don't jump around.
+    @State private var order: [String] = []
+    @State private var pendingSelect: DispatchWorkItem?
 
-    private var books: [BookRecord] {
-        var list = Array(store.sortedByRecent.prefix(12))
-        if let current = store.current, let i = list.firstIndex(where: { $0.id == current.id }), i != 0 {
-            list.remove(at: i)
+    private static func freshOrder(_ store: LibraryStore) -> [String] {
+        var list = Array(store.sortedByRecent.prefix(12)).map(\.id)
+        if let current = store.current?.id {
+            list.removeAll { $0 == current }
             list.insert(current, at: 0)
         }
         return list
+    }
+
+    private var books: [BookRecord] {
+        let ids = order.isEmpty ? Self.freshOrder(store) : order
+        return ids.compactMap { store.book($0) }
     }
 
     var body: some View {
@@ -251,7 +262,7 @@ struct OuterCoverView: View {
                     ScrollView(.horizontal) {
                         LazyHStack(spacing: 0) {
                             ForEach(books) { book in
-                                FullCover(book: book, leadingInset: inset.leading)
+                                FullCover(book: book, leadingInset: inset.leading, active: book.id == selection)
                                     .frame(width: full.width, height: full.height)
                                     .id(book.id)
                             }
@@ -274,16 +285,23 @@ struct OuterCoverView: View {
             }
         }
         .onAppear {
+            order = Self.freshOrder(store)
             selection = store.current?.id ?? books.first?.id
             landed = 0
             withAnimation(.timingCurve(0.2, 0.7, 0.25, 1, duration: 0.75)) { landed = 1 }
         }
         .onChange(of: selection) { _, id in
-            if let id, id != store.current?.id {
-                UISelectionFeedbackGenerator().selectionChanged()
+            guard let id, id != store.current?.id else { return }
+            UISelectionFeedbackGenerator().selectionChanged()
+            // Wait until the swipe has settled before doing any work, so swiping stays smooth.
+            pendingSelect?.cancel()
+            let work = DispatchWorkItem {
+                guard selection == id else { return }
                 store.select(id)
                 store.writeWidgetSnapshot()
             }
+            pendingSelect = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: work)
         }
         .preferredColorScheme(.dark)
         .statusBarHidden(true)
@@ -294,6 +312,8 @@ struct OuterCoverView: View {
 struct FullCover: View {
     let book: BookRecord
     var leadingInset: CGFloat = 0
+    /// Only the cover in view catches the light; the others stay still (keeps swiping smooth).
+    var active = true
     @EnvironmentObject private var store: LibraryStore
 
     private var whereLine: String? {
@@ -314,7 +334,7 @@ struct FullCover: View {
                         .aspectRatio(contentMode: .fill)
                         .frame(width: geo.size.width, height: geo.size.height)
                         .clipped()
-                        .overlay { Sheen() }
+                        .overlay { if active { Sheen() } }
                     // Real cover art stays untouched; your place sits on a small glass tab.
                     if let whereLine {
                         HStack(spacing: 8) {
@@ -333,8 +353,14 @@ struct FullCover: View {
                         .padding(.bottom, 20)
                     }
                 } else {
-                    ShimmerCover(book: book, footer: whereLine, contentInset: leadingInset)
-                        .frame(width: geo.size.width, height: geo.size.height)
+                    Group {
+                        if active {
+                            ShimmerCover(book: book, footer: whereLine, contentInset: leadingInset)
+                        } else {
+                            GeneratedCover(book: book, footer: whereLine, contentInset: leadingInset)
+                        }
+                    }
+                    .frame(width: geo.size.width, height: geo.size.height)
                 }
                 // Spine at the fold side, and a soft sheen like cloth or paper.
                 HStack(spacing: 0) {
@@ -357,7 +383,7 @@ struct FullCover: View {
                 .allowsHitTesting(false)
 
                 // The ribbon marking your page, hanging out of the bottom of the book.
-                if book.progress > 0.001 && !book.finished && store.coverImage(for: book) == nil {
+                if active && book.progress > 0.001 && !book.finished && store.coverImage(for: book) == nil {
                     SatinRibbon()
                         .frame(width: 24, height: min(150, geo.size.height * 0.2))
                         .position(x: geo.size.width * 0.8, y: geo.size.height - min(150, geo.size.height * 0.2) / 2 + 4)

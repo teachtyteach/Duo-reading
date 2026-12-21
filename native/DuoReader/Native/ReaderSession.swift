@@ -39,7 +39,8 @@ final class ReaderSession: ObservableObject {
     private var lastTurn = Date()
     private var countGeneration = 0
 
-    init(book: BookRecord, store: LibraryStore) throws {
+    /// `markOpened` is false when the book is only being made ready behind the folded cover.
+    init(book: BookRecord, store: LibraryStore, markOpened: Bool = true) throws {
         let loaded = try store.loadContent(book)
         var outline: [(title: String, page: Int)] = []
         if case .pdf(let doc) = loaded, let root = doc.outlineRoot {
@@ -49,7 +50,7 @@ final class ReaderSession: ObservableObject {
             }
         }
         var opened = book
-        opened.lastOpened = Date()
+        if markOpened { opened.lastOpened = Date() }
         self.book = opened
         self.store = store
         self.content = loaded
@@ -57,8 +58,17 @@ final class ReaderSession: ObservableObject {
         self.pdfOutline = outline
         self.visibleChapter = book.position.chapter
         narrator.session = self
+        if markOpened {
+            store.select(book.id)
+            store.update(opened)
+        }
+    }
+
+    /// The prepared book is now actually being read.
+    func markOpened() {
+        book.lastOpened = Date()
         store.select(book.id)
-        store.update(opened)
+        store.update(book)
     }
 
     var isPDF: Bool { if case .pdf = content { return true }; return false }

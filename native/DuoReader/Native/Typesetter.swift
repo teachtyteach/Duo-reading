@@ -68,6 +68,7 @@ struct Typesetter {
                 let p = paragraph(lineHeight: (titleFont.pointSize * 1.12).rounded(), indent: 0)
                 p.alignment = .natural
                 p.hyphenationFactor = 0
+                p.usesDefaultHyphenation = false
                 p.paragraphSpacingBefore = chapter.numeral.isEmpty ? 0 : size * 0.15
                 out.append(NSAttributedString(string: chapter.title + "\n", attributes: [
                     .font: titleFont, .foregroundColor: theme.ink, .paragraphStyle: p
@@ -107,6 +108,7 @@ struct Typesetter {
                     let p = paragraph(lineHeight: (lineHeight * 0.86).rounded(), indent: 0)
                     p.alignment = .natural
                     p.hyphenationFactor = 0
+                    p.usesDefaultHyphenation = false
                     p.paragraphSpacing = (lineHeight * 0.35).rounded()
                     let text = runs(block.runs, size: size * 0.82, color: theme.ink, paragraph: p)
                     text.append(NSAttributedString(string: end, attributes: [.font: body, .paragraphStyle: p]))
@@ -140,6 +142,7 @@ struct Typesetter {
                 let p = paragraph(lineHeight: (hSize * 1.25).rounded(), indent: 0)
                 p.alignment = .center
                 p.hyphenationFactor = 0
+                p.usesDefaultHyphenation = false
                 p.paragraphSpacingBefore = previous == nil ? 0 : lineHeight
                 p.paragraphSpacing = (lineHeight * 0.6).rounded()
                 let font = DR.uiDisplay(hSize, italic: true)
@@ -184,8 +187,11 @@ struct Typesetter {
         p.maximumLineHeight = lineHeight
         p.firstLineHeadIndent = indent
         p.alignment = style.justify ? .justified : .natural
-        p.hyphenationFactor = style.justify ? 0.92 : 0.5
-        p.lineBreakStrategy = [.pushOut]
+        // Hyphenate freely so justified lines stay tight, and don't push words down to avoid a
+        // short last line (that's what opened the big gaps between words).
+        p.usesDefaultHyphenation = true
+        p.hyphenationFactor = style.justify ? 1.0 : 0.5
+        p.lineBreakStrategy = []
         return p
     }
 

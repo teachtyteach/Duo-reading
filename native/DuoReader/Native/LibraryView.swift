@@ -215,11 +215,12 @@ struct LibraryView: View {
             .padding(.top, 10)
 
             Button {
+                if book.progress >= 0.999 { store.startOver(book.id) }
                 onOpen(book)
             } label: {
                 HStack(spacing: 9) {
                     Image(systemName: "play.fill").font(.system(size: 13))
-                    Text(book.progress <= 0.001 ? "Start reading" : (book.finished ? "Read again" : "Resume"))
+                    Text(book.progress <= 0.001 ? "Start reading" : (book.progress >= 0.999 ? "Read again" : "Resume"))
                         .font(DR.sans(16, weight: .semibold))
                 }
                 .foregroundStyle(Color(rgb: "#13201b"))

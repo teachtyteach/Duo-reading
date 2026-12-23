@@ -111,6 +111,8 @@ struct BookRecord: Codable, Identifiable, Hashable {
     /// Page count from the last time the book was laid out, with the style key it was counted for.
     var totalPages: Int?
     var pagesStyleKey: String?
+    /// Pages in each chapter for that style key, so page numbers show at once next time.
+    var chapterPages: [Int]?
     var pageNumber: Int?
     var finished = false
     /// Where it was downloaded from, like "gutenberg:2701".

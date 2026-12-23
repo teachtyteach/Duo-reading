@@ -24,11 +24,38 @@ final class Narrator: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     private var currentBase = 0
     private var lastID: ObjectIdentifier?
     private var chapter = 0
-    private var remoteReady = false
+    private var remoteTokens: [(MPRemoteCommand, Any)] = []
+    private var voice: AVSpeechSynthesisVoice?
+    private var pausedByCall = false
 
     override init() {
         super.init()
         synth.delegate = self
+        NotificationCenter.default.addObserver(self, selector: #selector(audioInterrupted(_:)),
+                                               name: AVAudioSession.interruptionNotification, object: nil)
+    }
+
+    @objc nonisolated private func audioInterrupted(_ note: Notification) {
+        guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+        Task { @MainActor [weak self] in self?.interrupted(type) }
+    }
+
+    /// A call or Siri: pause, then carry on afterward if we were reading.
+    private func interrupted(_ type: AVAudioSession.InterruptionType) {
+        guard isActive else { return }
+        if type == .began {
+            pausedByCall = isPlaying
+            synth.pauseSpeaking(at: .word)
+            isPlaying = false
+            updateNowPlaying()
+        } else if type == .ended, pausedByCall {
+            pausedByCall = false
+            activateAudio()
+            synth.continueSpeaking()
+            isPlaying = true
+            updateNowPlaying()
+        }
     }
 
     // MARK: - Controls
@@ -51,14 +78,28 @@ final class Narrator: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     }
 
     func stop() {
+        guard isActive else { return }      // nothing playing: leave the audio alone
         synth.stopSpeaking(at: .immediate)
         offsets.removeAll()
+        texts.removeAll()
         lastID = nil
+        voice = nil
+        pausedByCall = false
         isActive = false
         isPlaying = false
+        spokenText = ""
+        spokenRange = nil
         session?.pages?.showSpoken(chapter: chapter, range: nil)
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        for (command, token) in remoteTokens { command.removeTarget(token) }
+        remoteTokens = []
+        // Hand the sound back, off the main thread (it can take a moment), so book sounds
+        // follow the silent switch again and your music can resume.
+        DispatchQueue.global(qos: .userInitiated).async {
+            let audio = AVAudioSession.sharedInstance()
+            try? audio.setActive(false, options: .notifyOthersOnDeactivation)
+            try? audio.setCategory(.ambient, options: [.mixWithOthers])
+        }
     }
 
     /// Jumps a paragraph forward or back.
@@ -78,10 +119,9 @@ final class Narrator: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
     func setRate(_ value: Double) {
         rate = value
-        guard isActive, let session else { return }
-        // Restart from where the voice is, at the new speed.
-        let here = session.book.position
-        start(chapter: chapter, offset: max(here.offset, 0))
+        guard isActive else { return }
+        // Carry on from the word being spoken, at the new speed.
+        start(chapter: chapter, offset: currentBase + (spokenRange?.location ?? 0))
     }
 
     func start(chapter: Int, offset: Int) {
@@ -95,7 +135,8 @@ final class Narrator: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         setUpRemote()
 
         let text = session.chapterText(chapter) as NSString
-        let voice = Speaker.bestVoice()
+        if self.voice == nil { self.voice = Speaker.bestVoice() }   // looking through every voice is slow
+        let voice = self.voice
         let speed = Speaker.speechRate(rate)
         var location = min(max(0, offset), text.length)
         var count = 0
@@ -157,6 +198,7 @@ final class Narrator: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     private func spoke(_ id: ObjectIdentifier, range: NSRange) {
         guard let base = offsets[id] else { return }
         spokenRange = range
+        guard isActive else { return }
         session?.pages?.showSpoken(chapter: chapter, range: NSRange(location: base + range.location, length: range.length))
     }
 
@@ -187,21 +229,23 @@ final class Narrator: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     }
 
     private func setUpRemote() {
-        guard !remoteReady else { return }
-        remoteReady = true
+        guard remoteTokens.isEmpty else { return }
         let center = MPRemoteCommandCenter.shared()
-        center.playCommand.addTarget { [weak self] _ in
-            Task { @MainActor in if self?.isPlaying == false { self?.toggle() } }
-            return .success
+        func add(_ command: MPRemoteCommand, _ action: @escaping @MainActor (Narrator) -> Void) {
+            let token = command.addTarget { [weak self] _ in
+                Task { @MainActor [weak self] in if let self { action(self) } }
+                return .success
+            }
+            remoteTokens.append((command, token))
         }
-        center.pauseCommand.addTarget { [weak self] _ in
-            Task { @MainActor in if self?.isPlaying == true { self?.toggle() } }
-            return .success
-        }
-        center.togglePlayPauseCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.toggle() }
-            return .success
-        }
+        add(center.playCommand) { if !$0.isPlaying { $0.toggle() } }
+        add(center.pauseCommand) { if $0.isPlaying { $0.toggle() } }
+        add(center.togglePlayPauseCommand) { $0.toggle() }
+    }
+
+    /// The lock screen asks for this picture on its own thread.
+    nonisolated private static func artwork(_ cover: UIImage) -> MPMediaItemArtwork {
+        MPMediaItemArtwork(boundsSize: cover.size) { _ in cover }
     }
 
     private func updateNowPlaying() {
@@ -212,7 +256,7 @@ final class Narrator: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         ]
         if !session.book.author.isEmpty { info[MPMediaItemPropertyArtist] = session.book.author }
         if let cover = session.store.coverImage(for: session.book) {
-            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: cover.size) { _ in cover }
+            info[MPMediaItemPropertyArtwork] = Self.artwork(cover)
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }

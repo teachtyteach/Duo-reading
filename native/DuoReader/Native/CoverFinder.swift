@@ -19,21 +19,47 @@ enum CoverFinder {
         async let library = openLibrary(query, limit: 12)
         let a = await apple
         let b = await library
-        return a + b
+        return (a ?? []) + (b ?? [])
     }
 
+    enum Best { case found(UIImage), nothing, offline }
+
     /// The best cover for a book: a matching Apple Books cover at full size, else Open Library's.
-    static func best(title: String, author: String) async -> UIImage? {
+    static func best(title: String, author: String) async -> Best {
         let wanted = simplify(shortTitle(title))
-        guard !wanted.isEmpty else { return nil }
+        guard !wanted.isEmpty else { return .nothing }
         let query = author.isEmpty ? shortTitle(title) : "\(shortTitle(title)) \(author)"
-        for candidate in await appleBooks(query, limit: 10) where matches(candidate.title, wanted) {
-            if let image = await download(candidate.fullURL), image.size.height >= 800 { return image }
+        let apple = await appleBooks(query, limit: 10)
+        for candidate in ranked(apple ?? [], wanted: wanted, author: author) {
+            if let image = await download(candidate.fullURL), image.size.height >= 800 { return .found(image) }
         }
-        for candidate in await openLibrary(query, limit: 6) where matches(candidate.title, wanted) {
-            if let image = await download(candidate.fullURL), image.size.height >= 500 { return image }
+        let library = await openLibrary(query, limit: 6)
+        for candidate in ranked(library ?? [], wanted: wanted, author: author) {
+            if let image = await download(candidate.fullURL), image.size.height >= 500 { return .found(image) }
         }
-        return nil
+        return apple == nil || library == nil ? .offline : .nothing
+    }
+
+    /// Only covers for this very book: same title, same author. Exact titles come first.
+    private static func ranked(_ list: [CoverCandidate], wanted: String, author: String) -> [CoverCandidate] {
+        let right = list.filter { sameAuthor($0.author, author) }
+        let exact = right.filter { simplify(shortTitle($0.title)) == wanted }
+        let close = author.isEmpty ? [] : right.filter {
+            let t = simplify(shortTitle($0.title))
+            return t != wanted && t.count >= 4 && (t.hasPrefix(wanted) || wanted.hasPrefix(t))
+        }
+        return exact + close
+    }
+
+    private static func sameAuthor(_ found: String, _ author: String) -> Bool {
+        func names(_ s: String) -> Set<String> {
+            Set(s.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
+                .split(whereSeparator: { !$0.isLetter }).map(String.init).filter { $0.count > 2 })
+        }
+        let wanted = names(author)
+        guard !wanted.isEmpty else { return true }
+        // Both first and last name when we have them; one is enough for single names.
+        return names(found).intersection(wanted).count >= min(2, wanted.count)
     }
 
     static func download(_ url: URL) async -> UIImage? {
@@ -44,14 +70,14 @@ enum CoverFinder {
 
     // MARK: - Sources
 
-    private static func appleBooks(_ query: String, limit: Int) async -> [CoverCandidate] {
+    private static func appleBooks(_ query: String, limit: Int) async -> [CoverCandidate]? {
         var parts = URLComponents(string: "https://itunes.apple.com/search")!
         parts.queryItems = [URLQueryItem(name: "term", value: query), URLQueryItem(name: "media", value: "ebook"),
                             URLQueryItem(name: "limit", value: String(limit))]
         guard let url = parts.url,
               let result = try? await URLSession.shared.data(from: url),
               let json = try? JSONSerialization.jsonObject(with: result.0) as? [String: Any],
-              let items = json["results"] as? [[String: Any]] else { return [] }
+              let items = json["results"] as? [[String: Any]] else { return nil }
         return items.compactMap { item -> CoverCandidate? in
             guard let art = item["artworkUrl100"] as? String, art.contains("100x100") else { return nil }
             // Apple serves the same artwork at any size up to the original.
@@ -64,14 +90,14 @@ enum CoverFinder {
         }
     }
 
-    private static func openLibrary(_ query: String, limit: Int) async -> [CoverCandidate] {
+    private static func openLibrary(_ query: String, limit: Int) async -> [CoverCandidate]? {
         var parts = URLComponents(string: "https://openlibrary.org/search.json")!
         parts.queryItems = [URLQueryItem(name: "q", value: query), URLQueryItem(name: "limit", value: String(limit)),
                             URLQueryItem(name: "fields", value: "title,author_name,cover_i")]
         guard let url = parts.url,
               let result = try? await URLSession.shared.data(from: url),
               let json = try? JSONSerialization.jsonObject(with: result.0) as? [String: Any],
-              let docs = json["docs"] as? [[String: Any]] else { return [] }
+              let docs = json["docs"] as? [[String: Any]] else { return nil }
         return docs.compactMap { doc -> CoverCandidate? in
             guard let cover = doc["cover_i"] as? Int,
                   let thumb = URL(string: "https://covers.openlibrary.org/b/id/\(cover)-M.jpg"),
@@ -94,10 +120,5 @@ enum CoverFinder {
         var t = s.lowercased()
         for prefix in ["the ", "a ", "an "] where t.hasPrefix(prefix) { t = String(t.dropFirst(prefix.count)) }
         return t.filter { $0.isLetter || $0.isNumber }
-    }
-
-    private static func matches(_ found: String, _ wanted: String) -> Bool {
-        let f = simplify(shortTitle(found))
-        return !f.isEmpty && (f == wanted || f.hasPrefix(wanted) || wanted.hasPrefix(f))
     }
 }

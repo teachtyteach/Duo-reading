@@ -1,6 +1,7 @@
 import Foundation
 import PDFKit
 import CoreImage
+import ImageIO
 import UIKit
 import WidgetKit
 
@@ -55,6 +56,30 @@ final class LibraryStore: ObservableObject {
         UserDefaults.standard.set(id, forKey: "nativeCurrentBook")
     }
 
+    /// Saves what the open book knows (place, bookmarks, highlights) without touching its cover,
+    /// which may have changed since the book was opened.
+    func updateReading(_ book: BookRecord) {
+        guard let i = books.firstIndex(where: { $0.id == book.id }) else { return }
+        var merged = book
+        merged.hasCover = books[i].hasCover
+        merged.clothHex = books[i].clothHex
+        merged.coverChecked = books[i].coverChecked
+        merged.sourceID = books[i].sourceID
+        guard merged != books[i] else { return }
+        books[i] = merged
+        scheduleSave()
+    }
+
+    /// Puts a book back at its first page.
+    func startOver(_ id: String) {
+        guard var record = book(id) else { return }
+        record.position = ReadingPosition()
+        record.progress = 0
+        record.pageNumber = nil
+        record.finished = false
+        update(record)
+    }
+
     func update(_ book: BookRecord) {
         guard let i = books.firstIndex(where: { $0.id == book.id }) else { return }
         books[i] = book
@@ -79,14 +104,54 @@ final class LibraryStore: ObservableObject {
 
     func coverURL(for id: String) -> URL { folder(for: id).appendingPathComponent("cover.jpg") }
 
-    private var coverCache: [String: UIImage] = [:]
+    /// Covers are decoded at the size they're shown, not at full size every time.
+    enum CoverSize: Int, CaseIterable { case small = 480, large = 1300, full = 2200 }
 
-    func coverImage(for book: BookRecord) -> UIImage? {
+    private let coverCache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.totalCostLimit = 140 * 1024 * 1024
+        return c
+    }()
+
+    private func smallCoverURL(for id: String) -> URL { folder(for: id).appendingPathComponent("cover-small.jpg") }
+
+    func coverImage(for book: BookRecord, size: CoverSize = .large) -> UIImage? {
         guard book.hasCover else { return nil }
-        if let c = coverCache[book.id] { return c }
-        guard let img = UIImage(contentsOfFile: coverURL(for: book.id).path) else { return nil }
-        coverCache[book.id] = img
-        return img
+        let key = "\(book.id)|\(size.rawValue)" as NSString
+        if let hit = coverCache.object(forKey: key) { return hit }
+        var image: UIImage?
+        if size == .small {
+            let small = smallCoverURL(for: book.id)
+            image = Self.decode(small, maxPixel: size.rawValue)
+            if image == nil {
+                image = Self.decode(coverURL(for: book.id), maxPixel: size.rawValue)
+                try? image?.jpegData(compressionQuality: 0.85)?.write(to: small, options: .atomic)
+            }
+        } else {
+            image = Self.decode(coverURL(for: book.id), maxPixel: size.rawValue)
+        }
+        guard let image else { return nil }
+        coverCache.setObject(image, forKey: key, cost: Int(image.size.width * image.size.height) * 4)
+        return image
+    }
+
+    private func forgetCover(_ id: String) {
+        for size in CoverSize.allCases { coverCache.removeObject(forKey: "\(id)|\(size.rawValue)" as NSString) }
+        backdropCache[id] = nil
+        try? FileManager.default.removeItem(at: smallCoverURL(for: id))
+        lastWidgetCover = ""
+    }
+
+    nonisolated private static func decode(_ url: URL, maxPixel: Int) -> UIImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        return UIImage(cgImage: cg)
     }
 
     private var backdropCache: [String: UIImage] = [:]
@@ -95,7 +160,7 @@ final class LibraryStore: ObservableObject {
     /// A small, heavily blurred copy of the cover, for the library background. Made once per book.
     func backdrop(for book: BookRecord) -> UIImage? {
         if let b = backdropCache[book.id] { return b }
-        guard let cover = coverImage(for: book), cover.size.width > 0 else { return nil }
+        guard let cover = coverImage(for: book, size: .small), cover.size.width > 0 else { return nil }
         let width: CGFloat = 90
         let size = CGSize(width: width, height: (width * cover.size.height / cover.size.width).rounded())
         let format = UIGraphicsImageRendererFormat()
@@ -116,17 +181,30 @@ final class LibraryStore: ObservableObject {
         return image
     }
 
-    /// Loads a book's text (or PDF) to read it.
+    /// Loads a book's text (or PDF) right now.
     func loadContent(_ book: BookRecord) throws -> BookContent {
-        switch book.format {
+        try Self.read(format: book.format, folder: folder(for: book.id), builtinKey: book.builtinKey)
+    }
+
+    /// Loads a book in the background, so the screen never freezes on a long one.
+    func loadContent(_ book: BookRecord, completion: @escaping @MainActor (Result<BookContent, Error>) -> Void) {
+        let format = book.format, folder = folder(for: book.id), key = book.builtinKey
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = Result { try LibraryStore.read(format: format, folder: folder, builtinKey: key) }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    nonisolated private static func read(format: BookFormat, folder: URL, builtinKey: String?) throws -> BookContent {
+        switch format {
         case .pdf:
-            guard let doc = PDFDocument(url: folder(for: book.id).appendingPathComponent("book.pdf")) else { throw ImportError.unreadable }
+            guard let doc = PDFDocument(url: folder.appendingPathComponent("book.pdf")), doc.pageCount > 0 else { throw ImportError.unreadable }
             return .pdf(doc)
         case .builtin:
-            guard let key = book.builtinKey, let chapters = Builtins.chapters(for: key) else { throw ImportError.unreadable }
+            guard let key = builtinKey, let chapters = Builtins.chapters(for: key) else { throw ImportError.unreadable }
             return .chapters(chapters)
         case .epub, .text:
-            let data = try Data(contentsOf: folder(for: book.id).appendingPathComponent("content.json"))
+            let data = try Data(contentsOf: folder.appendingPathComponent("content.json"))
             return .chapters(try JSONDecoder().decode([ChapterContent].self, from: data))
         }
     }
@@ -157,63 +235,79 @@ final class LibraryStore: ObservableObject {
     func importFile(_ url: URL) async throws -> BookRecord {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        let data = try Data(contentsOf: url)
-        let name = url.deletingPathExtension().lastPathComponent
-            .replacingOccurrences(of: "_", with: " ")
-        let ext = url.pathExtension.lowercased()
         let id = UUID().uuidString
         let folder = self.folder(for: id)
+        let cloth = Self.palette.randomElement() ?? "#17463a"
+        do {
+            // Reading, unpacking and shrinking the cover all happen off the main thread.
+            let record = try await Task.detached(priority: .userInitiated) {
+                try LibraryStore.buildRecord(from: url, id: id, folder: folder, cloth: cloth)
+            }.value
+            books.append(record)
+            saveNow()
+            return record
+        } catch {
+            try? FileManager.default.removeItem(at: folder)   // leave nothing half-added behind
+            throw error
+        }
+    }
+
+    nonisolated private static func buildRecord(from url: URL, id: String, folder: URL, cloth: String) throws -> BookRecord {
+        let data = try Data(contentsOf: url)
+        let name = url.deletingPathExtension().lastPathComponent.replacingOccurrences(of: "_", with: " ")
+        let ext = url.pathExtension.lowercased()
+        let coverFile = folder.appendingPathComponent("cover.jpg")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
 
-        var record: BookRecord
         if ext == "pdf" {
-            guard let doc = PDFDocument(data: data) else { throw ImportError.unreadable }
+            guard let doc = PDFDocument(data: data), doc.pageCount > 0 else { throw ImportError.unreadable }
             try data.write(to: folder.appendingPathComponent("book.pdf"))
             let attrs = doc.documentAttributes ?? [:]
             let title = (attrs[PDFDocumentAttribute.titleAttribute] as? String).flatMap { EPUBParser.clean($0) } ?? name
             let author = (attrs[PDFDocumentAttribute.authorAttribute] as? String).flatMap { EPUBParser.clean($0) } ?? ""
-            record = BookRecord(id: id, title: title, author: author, format: .pdf, clothHex: Self.palette.randomElement()!)
+            var record = BookRecord(id: id, title: title, author: author, format: .pdf, clothHex: cloth)
             record.chapterWeights = [doc.pageCount]
             record.chapterTitles = [title]
             if let page = doc.page(at: 0) {
                 let thumb = page.thumbnail(of: CGSize(width: 600, height: 900), for: .mediaBox)
-                if let jpg = thumb.jpegData(compressionQuality: 0.85) {
-                    try? jpg.write(to: coverURL(for: id))
+                if let jpg = thumb.jpegData(compressionQuality: 0.85), (try? jpg.write(to: coverFile)) != nil {
                     record.hasCover = true
-                    record.clothHex = Self.clothColor(from: thumb) ?? record.clothHex
+                    record.clothHex = clothColor(from: thumb) ?? cloth
                 }
             }
+            return record
+        }
+
+        let parsed: ParsedBook
+        if ext == "epub" {
+            parsed = try EPUBParser.parse(data, fallbackTitle: name)
         } else {
-            let parsed: ParsedBook = try await Task.detached(priority: .userInitiated) {
-                if ext == "epub" {
-                    return try EPUBParser.parse(data, fallbackTitle: name)
-                }
-                guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
-                    throw ImportError.unreadable
-                }
-                let book = TextBookParser.parse(text, fallbackTitle: name)
-                if book.chapters.isEmpty { throw ImportError.empty }
-                return book
-            }.value
-            let encoded = try JSONEncoder().encode(parsed.chapters)
-            try encoded.write(to: folder.appendingPathComponent("content.json"))
-            record = BookRecord(id: id, title: parsed.title, author: parsed.author,
-                                format: ext == "epub" ? .epub : .text, clothHex: Self.palette.randomElement()!)
-            record.chapterTitles = parsed.chapters.map(\.title)
-            record.chapterNumerals = parsed.chapters.map(\.numeral)
-            record.chapterWeights = parsed.chapters.map { max(1, $0.characterCount) }
-            if let coverData = parsed.cover, let img = UIImage(data: coverData) {
-                let scaled = Self.scaled(img, maxHeight: 1400)
-                if let jpg = scaled.jpegData(compressionQuality: 0.88) {
-                    try? jpg.write(to: coverURL(for: id))
-                    record.hasCover = true
-                    record.clothHex = Self.clothColor(from: scaled) ?? record.clothHex
-                }
+            guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+                throw ImportError.unreadable
+            }
+            parsed = TextBookParser.parse(text, fallbackTitle: name)
+        }
+        if parsed.chapters.isEmpty { throw ImportError.empty }
+        try JSONEncoder().encode(parsed.chapters).write(to: folder.appendingPathComponent("content.json"))
+        var record = BookRecord(id: id, title: parsed.title, author: parsed.author,
+                                format: ext == "epub" ? .epub : .text, clothHex: cloth)
+        record.chapterTitles = parsed.chapters.map(\.title)
+        record.chapterNumerals = parsed.chapters.map(\.numeral)
+        record.chapterWeights = parsed.chapters.map { max(1, $0.characterCount) }
+        if let coverData = parsed.cover, let image = UIImage(data: coverData) {
+            let made = pressCover(image, maxHeight: 2400)
+            if let jpg = made.jpg, (try? jpg.write(to: coverFile)) != nil {
+                record.hasCover = true
+                record.clothHex = made.cloth ?? cloth
             }
         }
-        books.append(record)
-        saveNow()
         return record
+    }
+
+    /// Shrinks and compresses cover art, and picks its cloth color.
+    nonisolated private static func pressCover(_ image: UIImage, maxHeight: CGFloat) -> (jpg: Data?, cloth: String?) {
+        let small = scaled(image, maxHeight: maxHeight)
+        return (small.jpegData(compressionQuality: 0.9), clothColor(from: small))
     }
 
     // MARK: - Covers
@@ -225,30 +319,30 @@ final class LibraryStore: ObservableObject {
     }
 
     /// Puts a new cover on a book. The first cover the book came with is kept, to go back to.
-    func setCover(_ image: UIImage, for id: String) {
-        guard var record = book(id) else { return }
+    func setCover(_ image: UIImage, for id: String) async {
+        let made = await Task.detached(priority: .userInitiated) {
+            LibraryStore.pressCover(image, maxHeight: 2400)
+        }.value
+        guard let jpg = made.jpg, var record = book(id) else { return }
         try? FileManager.default.createDirectory(at: folder(for: id), withIntermediateDirectories: true)
         let current = coverURL(for: id)
         if record.hasCover, !hasOriginalCover(id), FileManager.default.fileExists(atPath: current.path) {
             try? FileManager.default.copyItem(at: current, to: originalCoverURL(for: id))
         }
-        let scaled = Self.scaled(image, maxHeight: 2400)
-        guard let jpg = scaled.jpegData(compressionQuality: 0.9) else { return }
-        try? jpg.write(to: current, options: .atomic)
-        coverCache[id] = nil
-        backdropCache[id] = nil
+        do { try jpg.write(to: current, options: .atomic) } catch { return }
+        forgetCover(id)
         record.hasCover = true
         record.coverChecked = true
-        record.clothHex = Self.clothColor(from: scaled) ?? record.clothHex
+        record.clothHex = made.cloth ?? record.clothHex
         update(record)
         saveNow()
     }
 
     /// Goes back to the cover that came with the book.
-    func restoreOriginalCover(_ id: String) {
+    func restoreOriginalCover(_ id: String) async {
         guard hasOriginalCover(id), let data = try? Data(contentsOf: originalCoverURL(for: id)),
               let image = UIImage(data: data) else { return }
-        setCover(image, for: id)
+        await setCover(image, for: id)
     }
 
     /// Uses the drawn clothbound cover instead of any art.
@@ -259,8 +353,7 @@ final class LibraryStore: ObservableObject {
             try? FileManager.default.copyItem(at: current, to: originalCoverURL(for: id))
         }
         try? FileManager.default.removeItem(at: current)
-        coverCache[id] = nil
-        backdropCache[id] = nil
+        forgetCover(id)
         record.hasCover = false
         record.coverChecked = true
         if !Self.palette.contains(record.clothHex) { record.clothHex = Self.palette[id.unicodeScalars.reduce(0) { ($0 &* 31 &+ Int($1.value)) & 0xffff } % Self.palette.count] }
@@ -272,11 +365,17 @@ final class LibraryStore: ObservableObject {
     /// Done once per book; drawn covers on the built-in classics are left alone.
     func upgradeCover(for id: String) async {
         guard let book = book(id), book.format != .builtin, book.coverChecked != true else { return }
-        let currentHeight = coverImage(for: book)?.size.height ?? 0
-        let found = await CoverFinder.best(title: book.title, author: book.author)
-        if let found, found.size.height > max(600, currentHeight * 1.25) {
-            setCover(found, for: id)
-        } else if var record = self.book(id) {
+        // The file's real size, without decoding the picture.
+        let currentHeight = book.hasCover ? (UIImage(contentsOfFile: coverURL(for: id).path)?.size.height ?? 0) : 0
+        let result = await CoverFinder.best(title: book.title, author: book.author)
+        // You may have picked a cover yourself while this was looking.
+        guard var record = self.book(id), record.coverChecked != true else { return }
+        switch result {
+        case .offline:
+            return   // couldn't look, so try again next time
+        case .found(let image) where image.size.height > max(600, currentHeight * 1.25):
+            await setCover(image, for: id)
+        default:
             record.coverChecked = true
             update(record)
         }
@@ -287,33 +386,6 @@ final class LibraryStore: ObservableObject {
         for id in books.filter({ $0.format != .builtin && $0.coverChecked != true }).map(\.id) {
             await upgradeCover(for: id)
         }
-    }
-
-    /// Finds real cover art on Open Library for a book that came without any.
-    func fetchCover(for id: String) async {
-        guard let book = book(id), !book.hasCover, book.format != .builtin else { return }
-        var parts = URLComponents(string: "https://openlibrary.org/search.json")!
-        var query = [URLQueryItem(name: "title", value: book.title), URLQueryItem(name: "limit", value: "3"),
-                     URLQueryItem(name: "fields", value: "cover_i")]
-        if !book.author.isEmpty { query.append(URLQueryItem(name: "author", value: book.author)) }
-        parts.queryItems = query
-        guard let url = parts.url,
-              let search = try? await URLSession.shared.data(from: url),
-              let json = try? JSONSerialization.jsonObject(with: search.0) as? [String: Any],
-              let docs = json["docs"] as? [[String: Any]],
-              let coverID = docs.compactMap({ $0["cover_i"] as? Int }).first,
-              let imageURL = URL(string: "https://covers.openlibrary.org/b/id/\(coverID)-L.jpg"),
-              let fetched = try? await URLSession.shared.data(from: imageURL),
-              let image = UIImage(data: fetched.0), image.size.width > 60 else { return }
-        let scaled = Self.scaled(image, maxHeight: 1400)
-        guard let jpg = scaled.jpegData(compressionQuality: 0.88), var record = self.book(id) else { return }
-        try? jpg.write(to: coverURL(for: id))
-        coverCache[id] = nil
-        backdropCache[id] = nil
-        record.hasCover = true
-        record.clothHex = Self.clothColor(from: scaled) ?? record.clothHex
-        update(record)
-        saveNow()
     }
 
     /// Downloads a free book and puts it on the shelf.
@@ -341,8 +413,19 @@ final class LibraryStore: ObservableObject {
 
     private func load() {
         if let data = try? Data(contentsOf: libraryURL),
-           let saved = try? JSONDecoder().decode([BookRecord].self, from: data) {
-            books = saved
+           !data.isEmpty {
+            if let saved = try? JSONDecoder().decode([BookRecord].self, from: data) {
+                books = saved
+            } else {
+                // Never lose the library to one bad entry: keep a copy, then save every book that reads.
+                try? data.write(to: root.appendingPathComponent("library-backup.json"))
+                let items = (try? JSONSerialization.jsonObject(with: data)) as? [Any] ?? []
+                books = items.compactMap { item -> BookRecord? in
+                    guard JSONSerialization.isValidJSONObject(item),
+                          let one = try? JSONSerialization.data(withJSONObject: item) else { return nil }
+                    return try? JSONDecoder().decode(BookRecord.self, from: one)
+                }
+            }
         }
         // Add any built-in classics that aren't here yet (and weren't removed).
         let hidden = Set(UserDefaults.standard.stringArray(forKey: "hiddenBuiltins") ?? [])
@@ -370,22 +453,35 @@ final class LibraryStore: ObservableObject {
 
     private func scheduleSave() {
         saveWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.saveNow() }
+        let work = DispatchWorkItem { [weak self] in self?.saveInBackground() }
         saveWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: work)
     }
 
+    private let saveQueue = DispatchQueue(label: "duo.save", qos: .userInitiated)
+
+    /// Writes the library before returning (used when the app is about to go away).
     func saveNow() {
         saveWork?.cancel()
-        if let data = try? JSONEncoder().encode(books) {
-            try? data.write(to: libraryURL, options: .atomic)
-        }
+        let books = self.books, url = libraryURL
+        saveQueue.sync { LibraryStore.write(books, to: url) }
         writeWidgetSnapshot()
+    }
+
+    private func saveInBackground() {
+        let books = self.books, url = libraryURL
+        saveQueue.async { LibraryStore.write(books, to: url) }
+        writeWidgetSnapshot()
+    }
+
+    nonisolated private static func write(_ books: [BookRecord], to url: URL) {
+        if let data = try? JSONEncoder().encode(books) { try? data.write(to: url, options: .atomic) }
     }
 
     // MARK: - Widgets
 
     private var lastSnapshotKey = ""
+    private var lastWidgetCover = ""
 
     func writeWidgetSnapshot() {
         guard let book = current else { return }
@@ -396,15 +492,16 @@ final class LibraryStore: ObservableObject {
             clothHex: book.clothHex, foilHex: "#d6b06b", hasCover: book.hasCover, updated: Date()
         )
         snapshot.save()
-        let key = "\(book.id)|\(Int(book.progress * 100))|\(stats.today)"
+        let key = "\(book.id)|\(Int(book.progress * 100))|\(stats.today)|\(book.hasCover)|\(book.clothHex)"
         if key != lastSnapshotKey {
-            if let dest = DuoShared.coverURL {
-                if book.hasCover {
-                    try? FileManager.default.removeItem(at: dest)
-                    try? FileManager.default.copyItem(at: coverURL(for: book.id), to: dest)
-                } else {
-                    try? FileManager.default.removeItem(at: dest)
+            // Widgets get the small cover (they have little memory), and only when it changes.
+            let coverKey = "\(book.id)|\(book.hasCover)|\(book.clothHex)"
+            if coverKey != lastWidgetCover, let dest = DuoShared.coverURL {
+                try? FileManager.default.removeItem(at: dest)
+                if coverImage(for: book, size: .small) != nil {
+                    try? FileManager.default.copyItem(at: smallCoverURL(for: book.id), to: dest)
                 }
+                lastWidgetCover = coverKey
             }
             lastSnapshotKey = key
             WidgetCenter.shared.reloadAllTimelines()
@@ -413,19 +510,20 @@ final class LibraryStore: ObservableObject {
 
     // MARK: - Helpers
 
-    static func scaled(_ image: UIImage, maxHeight: CGFloat) -> UIImage {
+    nonisolated static func scaled(_ image: UIImage, maxHeight: CGFloat) -> UIImage {
         guard image.size.height > maxHeight else { return image }
         let scale = maxHeight / image.size.height
         let size = CGSize(width: (image.size.width * scale).rounded(), height: maxHeight)
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
+        format.preferredRange = .standard
         return UIGraphicsImageRenderer(size: size, format: format).image { _ in
             image.draw(in: CGRect(origin: .zero, size: size))
         }
     }
 
     /// A deep cloth color taken from the cover art.
-    static func clothColor(from image: UIImage) -> String? {
+    nonisolated static func clothColor(from image: UIImage) -> String? {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.preferredRange = .standard
@@ -456,7 +554,11 @@ enum Builtins {
 
     private static var fileCache: [String: [[String: Any]]] = [:]
 
+    private static let lock = NSLock()
+
     private static func books(in file: String) -> [[String: Any]] {
+        lock.lock()
+        defer { lock.unlock() }
         if let cached = fileCache[file] { return cached }
         let url = Bundle.main.url(forResource: file, withExtension: "json", subdirectory: "Web")
             ?? Bundle.main.url(forResource: file, withExtension: "json")

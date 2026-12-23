@@ -644,7 +644,7 @@ struct ContentsSheet: View {
             .swipeActions {
                 Button(role: .destructive) {
                     session.book.bookmarks.removeAll { $0.id == b.id }
-                    session.store.update(session.book)
+                    session.store.updateReading(session.book)
                     session.pages?.refreshDecorations()
                     if let v = session.pages?.visibleRange() {
                         session.isBookmarked = session.book.bookmarks.contains { $0.position.chapter == v.chapter && $0.position.offset >= v.start && $0.position.offset < max(v.end, v.start + 1) }
@@ -675,7 +675,7 @@ struct ContentsSheet: View {
             .swipeActions {
                 Button(role: .destructive) {
                     session.book.highlights.removeAll { $0.id == h.id }
-                    session.store.update(session.book)
+                    session.store.updateReading(session.book)
                     session.pages?.reapplyHighlights(chapter: h.chapter)
                 } label: { Label("Delete", systemImage: "trash") }
             }

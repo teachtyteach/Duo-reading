@@ -4,14 +4,22 @@ extension Notification.Name {
     static let duoContinueReading = Notification.Name("duoContinueReading")
 }
 
+/// The latest hinge reading. A plain object on purpose: the hinge reports many times a second,
+/// and nothing on screen should be rebuilt just because it moved.
+final class HingeBox {
+    /// 0 closed … 1 flat. Nil until the Duo reports it.
+    var openness: Double?
+    var full = true
+}
+
 /// Decides what the Duo shows: the cover when folded, the library and two-page reader when open.
 struct NativeRoot: View {
     @StateObject private var store = LibraryStore()
     @State private var session: ReaderSession?
     @State private var openError: String?
-    /// The real hinge: 0 closed … 1 flat. Nil until the Duo reports it.
-    @State private var hinge: Double?
-    @State private var hingeFull = true
+    @State private var hinge = HingeBox()
+    /// Counts openings, so a slow book can't appear over one you opened after it.
+    @State private var opening = 0
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
@@ -39,34 +47,40 @@ struct NativeRoot: View {
                 guard folded, let id, session?.book.id != id, let book = store.book(id),
                       session?.narrator.isActive != true else { return }   // don't cut off the narrator
                 session?.close()
+                session = nil      // never unfold onto the book you just swiped away from
                 openBook(book, animated: false, prepare: true)
             }
             .onChange(of: folded) { _, isFolded in
                 if isFolded { FoldFeel.shared.closedShut() }
                 if isFolded, let session {
-                    session.store.update(session.book)
-                    session.store.saveNow()
+                    session.pause()
                 } else if isFolded, let book = store.current {
                     // Get the book on the cover ready now, so unfolding shows its pages instantly.
                     openBook(book, animated: false, prepare: true)
                 } else if !isFolded, let session {
                     session.markOpened()
                     // Back open: if the hinge isn't reporting, ease the pages open again.
-                    session.wantsOpeningAnimation = hinge == nil || hingeFull
-                    session.hingeOpenness = hingeFull ? nil : hinge
+                    session.wantsOpeningAnimation = hinge.openness == nil || hinge.full
+                    session.hingeOpenness = hinge.full ? nil : hinge.openness
                 } else if !isFolded, session == nil, let book = store.current {
                     // Unfolding the Duo opens the book you were looking at on the cover, right away:
                     // the pages are already there as the screen lights up.
                     openBook(book, animated: false)
                 }
             }
+            .onAppear {
+                // Started while folded: have the book on the cover ready.
+                if folded, session == nil, let book = store.current { openBook(book, animated: false, prepare: true) }
+            }
         }
+        // The keyboard (searching for a book or cover) must not look like a smaller screen.
+        .ignoresSafeArea(.keyboard)
         .environmentObject(store)
         // Dark around the library; while reading, the reader sets light or dark to match the page.
         .preferredColorScheme(session == nil ? .dark : nil)
         .modifier(HingeReader { openness, fullyOpen in
-            hinge = openness
-            hingeFull = fullyOpen
+            hinge.openness = openness
+            hinge.full = fullyOpen
             if let openness {
                 if !fullyOpen { FoldFeel.shared.moving(openness: openness) }
                 session?.hingeMoved(openness: openness, fullyOpen: fullyOpen)
@@ -83,6 +97,7 @@ struct NativeRoot: View {
             continueReading()
         }
         .task {
+            FoldFeel.shared.warmUp()
             // Once per book: look for a sharper cover online.
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             await store.upgradeAllCovers()
@@ -97,6 +112,8 @@ struct NativeRoot: View {
             if phase == .background {
                 session?.pause()
                 store.saveNow()
+            } else if phase == .active {
+                session?.resume()
             }
         }
         .alert("Couldn’t open this book", isPresented: Binding(get: { openError != nil }, set: { if !$0 { openError = nil } })) {
@@ -120,30 +137,38 @@ struct NativeRoot: View {
         openBook(book)
     }
 
-    private func openBook(_ book: BookRecord) {
-        openBook(book, animated: true)
+    /// `prepare`: the Duo is folded; get the book ready without counting it as opened.
+    private func openBook(_ book: BookRecord, animated: Bool = true, prepare: Bool = false) {
+        let record = store.book(book.id) ?? book
+        opening += 1
+        let turn = opening
+        if !animated && !prepare {
+            // Unfolding: the pages have to be there as the screen lights up, so load right now.
+            show(record, Result { try store.loadContent(record) }, animated: false, prepare: false)
+            return
+        }
+        if animated { UIImpactFeedbackGenerator(style: .soft).impactOccurred() }
+        store.loadContent(record) { result in
+            guard turn == opening else { return }
+            show(record, result, animated: animated, prepare: prepare)
+        }
     }
 
-    /// `prepare`: the Duo is folded; get the book ready without counting it as opened.
-    private func openBook(_ book: BookRecord, animated: Bool, prepare: Bool = false) {
-        do {
-            let s = try ReaderSession(book: store.book(book.id) ?? book, store: store, markOpened: !prepare)
+    private func show(_ book: BookRecord, _ result: Result<BookContent, Error>, animated: Bool, prepare: Bool) {
+        switch result {
+        case .failure(let error):
+            if !prepare { openError = error.localizedDescription }
+        case .success(let content):
+            let s = ReaderSession(book: store.book(book.id) ?? book, store: store, content: content, markOpened: !prepare)
             s.showControls = false
-            if let hinge, !hingeFull {
+            if let now = hinge.openness, !hinge.full {
                 // Opening the Duo right now: the hinge itself turns the pages flat.
-                s.hingeOpenness = hinge
+                s.hingeOpenness = now
                 s.wantsOpeningAnimation = false
             }
-            if animated {
-                UIImpactFeedbackGenerator(style: .soft).impactOccurred()
-                withAnimation(.spring(response: 0.5, dampingFraction: 0.88)) { session = s }
-            } else {
-                var t = Transaction()
-                t.disablesAnimations = true
-                withTransaction(t) { session = s }
-            }
-        } catch {
-            openError = error.localizedDescription
+            var t = Transaction(animation: animated ? .spring(response: 0.5, dampingFraction: 0.88) : nil)
+            t.disablesAnimations = !animated
+            withTransaction(t) { session = s }
         }
     }
 
@@ -335,7 +360,7 @@ struct FullCover: View {
     var body: some View {
         GeometryReader { geo in
             ZStack(alignment: .bottom) {
-                if let image = store.coverImage(for: book) {
+                if let image = store.coverImage(for: book, size: .full) {
                     // The whole cover, never cropped. Any space around it is filled with a
                     // soft blur of the same art.
                     ZStack {
@@ -402,7 +427,7 @@ struct FullCover: View {
                 .allowsHitTesting(false)
 
                 // The ribbon marking your page, hanging out of the bottom of the book.
-                if active && book.progress > 0.001 && !book.finished && store.coverImage(for: book) == nil {
+                if active && book.progress > 0.001 && !book.finished && !book.hasCover {
                     SatinRibbon()
                         .frame(width: 24, height: min(150, geo.size.height * 0.2))
                         .position(x: geo.size.width * 0.8, y: geo.size.height - min(150, geo.size.height * 0.2) / 2 + 4)

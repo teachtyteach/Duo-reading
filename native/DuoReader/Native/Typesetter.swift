@@ -298,6 +298,8 @@ struct PlacedDropCap {
 final class ChapterLayout {
     let storage: NSTextStorage
     let manager = NSLayoutManager()
+    /// The chapter's characters, kept once (asking the storage each time copies the whole chapter).
+    private let characters: NSString
     private(set) var containers: [NSTextContainer] = []
     private(set) var pageStarts: [Int] = []
     private(set) var dropCap: PlacedDropCap?
@@ -308,6 +310,7 @@ final class ChapterLayout {
 
     init(chapter: TypesetChapter, size: CGSize, padToEven: Bool) {
         storage = NSTextStorage(attributedString: chapter.text)
+        characters = NSString(string: chapter.text.string)
         storage.addLayoutManager(manager)
         manager.allowsNonContiguousLayout = false
         let lineHeight = chapter.lineHeight
@@ -374,7 +377,7 @@ final class ChapterLayout {
     /// The page's last line is a paragraph's first line, and the paragraph goes on.
     private func endsWithOrphan(_ glyphs: NSRange) -> Bool {
         guard let line = lastLine(glyphs) else { return false }
-        let text = storage.string as NSString
+        let text = characters
         let startsParagraph = line.location == 0 || text.character(at: line.location - 1) == 10
         let lastChar = NSMaxRange(line) - 1
         let endsParagraph = lastChar < 0 || lastChar >= text.length || text.character(at: lastChar) == 10
@@ -384,7 +387,7 @@ final class ChapterLayout {
     /// The rest of the paragraph after this page would be a single line on the next page.
     private func leavesWidow(_ glyphs: NSRange, width: CGFloat) -> Bool {
         let chars = manager.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
-        let text = storage.string as NSString
+        let text = characters
         let start = NSMaxRange(chars)
         guard start < text.length, start > 0, text.character(at: start - 1) != 10 else { return false }
         let rest = text.range(of: "\n", options: [], range: NSRange(location: start, length: text.length - start))

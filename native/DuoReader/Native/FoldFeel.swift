@@ -34,6 +34,9 @@ final class FoldFeel {
     private let format = AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1)!
     private var buffers: [String: AVAudioPCMBuffer] = [:]
     private var audioReady = false
+    /// Sound work happens here, never on the main thread, so it can't stutter a page turn.
+    private let audioQueue = DispatchQueue(label: "duo.sound", qos: .userInteractive)
+    private var rest: DispatchWorkItem?
 
     // MARK: - Events
 
@@ -46,12 +49,13 @@ final class FoldFeel {
         defer { lastOpenness = openness; lastTime = now }
         guard let last = lastOpenness, supportsHaptics else { return }
         let speed = abs(openness - last) / max(0.008, now.timeIntervalSince(lastTime))
-        guard speed > 0.02 else { return }
+        guard speed > 0.12 else { return }      // a hand trembling isn't a fold
         startHaptics()
         guard FoldTuning.haptics > 0.01 else { return }
         let intensity = Float(min(1, (min(1, speed / 2.4) * 0.6 + 0.06) * FoldTuning.haptics))
         let sharpness = Float(0.08 + (1 - openness) * 0.22)
         if friction == nil, let engine = hapticEngine {
+            try? engine.start()                  // it rests by itself when idle
             let event = CHHapticEvent(eventType: .hapticContinuous, parameters: [
                 CHHapticEventParameter(parameterID: .hapticIntensity, value: 0.8),
                 CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.12)
@@ -106,42 +110,65 @@ final class FoldFeel {
         engine?.playsHapticsOnly = true
         engine?.isAutoShutdownEnabled = true
         engine?.resetHandler = { [weak self] in
-            self?.friction = nil
-            try? self?.hapticEngine?.start()
+            DispatchQueue.main.async { self?.friction = nil }
         }
-        engine?.stoppedHandler = { [weak self] _ in self?.friction = nil }
+        engine?.stoppedHandler = { [weak self] _ in
+            DispatchQueue.main.async { self?.friction = nil }
+        }
         try? engine?.start()
         hapticEngine = engine
     }
 
     // MARK: - Sound
 
-    private func play(_ name: String, volume: Float) {
+    /// Makes the sounds ahead of time, so the first page turn isn't held up.
+    func warmUp() {
         guard soundsOn else { return }
-        prepareAudio()
-        guard audioReady, let buffer = buffers[name] else { return }
-        if !audio.isRunning { try? audio.start() }
-        player.volume = volume * Float(FoldTuning.volume)
-        player.scheduleBuffer(buffer, at: nil, options: .interrupts, completionHandler: nil)
-        if !player.isPlaying { player.play() }
+        audioQueue.async { [self] in makeSounds() }
     }
 
-    private func prepareAudio() {
-        guard !audioReady else { return }
+    private func play(_ name: String, volume: Float) {
+        guard soundsOn else { return }
+        let level = volume * Float(FoldTuning.volume)
+        audioQueue.async { [self] in
+            makeSounds()
+            guard let buffer = buffers[name], wake() else { return }
+            player.volume = level
+            player.scheduleBuffer(buffer, at: nil, options: .interrupts, completionHandler: nil)
+            player.play()
+            // Let the sound system sleep between turns, to save battery.
+            rest?.cancel()
+            let work = DispatchWorkItem { [self] in
+                player.stop()
+                audio.pause()
+            }
+            rest = work
+            audioQueue.asyncAfter(deadline: .now() + 3, execute: work)
+        }
+    }
+
+    /// Starts the sound engine if it's asleep. False when it can't (during a call, say): playing
+    /// anyway would crash.
+    private func wake() -> Bool {
+        if audio.isRunning { return true }
         let session = AVAudioSession.sharedInstance()
         // Don't stop the user's music, and stay quiet with the silent switch on
         // (the narrator switches to spoken-audio playback when it starts).
         if session.category == .soloAmbient {
             try? session.setCategory(.ambient, options: [.mixWithOthers])
         }
-        try? session.setActive(true)
+        try? audio.start()
+        return audio.isRunning
+    }
+
+    private func makeSounds() {
+        guard !audioReady else { return }
+        audioReady = true
         audio.attach(player)
         audio.connect(player, to: audio.mainMixerNode, format: format)
-        do { try audio.start() } catch { return }
         buffers["thump"] = Self.synth(seconds: 0.42, format: format, thumpSample)
         buffers["settle"] = Self.synth(seconds: 0.4, format: format, settleSample)
         buffers["rustle"] = Self.synth(seconds: 0.3, format: format, rustleSample)
-        audioReady = true
     }
 
     /// Low body of a hardcover meeting itself, a little paper click on top.

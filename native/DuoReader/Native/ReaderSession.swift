@@ -25,6 +25,7 @@ final class ReaderSession: ObservableObject {
     /// Held half-open like a paperback (two pages, one on each half).
     @Published private(set) var paperback = false
     private var paperbackPending: DispatchWorkItem?
+    private var paperbackRest: Double = 1
 
     weak var pages: BookPagesController?
     let narrator = Narrator()
@@ -37,11 +38,36 @@ final class ReaderSession: ObservableObject {
     let pdfOutline: [(title: String, page: Int)]
 
     private var lastTurn = Date()
+    /// Only time with the book actually open counts (not a book waiting behind the folded cover).
+    private var isReading = false
+    private var pendingStore: DispatchWorkItem?
+
+    private func countTime() {
+        let now = Date()
+        if isReading || narrator.isPlaying { ReadingClock.add(seconds: min(180, now.timeIntervalSince(lastTurn))) }
+        lastTurn = now
+    }
+
+    /// Hands the new place to the library shortly after a turn, so the turn itself stays smooth.
+    private func storeSoon() {
+        pendingStore?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.store.updateReading(self.book)
+        }
+        pendingStore = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: work)
+    }
+
+    private func storeNow() {
+        pendingStore?.cancel()
+        pendingStore = nil
+        store.updateReading(book)
+    }
     private var countGeneration = 0
 
     /// `markOpened` is false when the book is only being made ready behind the folded cover.
-    init(book: BookRecord, store: LibraryStore, markOpened: Bool = true) throws {
-        let loaded = try store.loadContent(book)
+    init(book: BookRecord, store: LibraryStore, content loaded: BookContent, markOpened: Bool = true) {
         var outline: [(title: String, page: Int)] = []
         if case .pdf(let doc) = loaded, let root = doc.outlineRoot {
             for i in 0..<root.numberOfChildren {
@@ -57,18 +83,21 @@ final class ReaderSession: ObservableObject {
         self.style = ReaderStyle.load()
         self.pdfOutline = outline
         self.visibleChapter = book.position.chapter
+        self.isReading = markOpened
         narrator.session = self
         if markOpened {
             store.select(book.id)
-            store.update(opened)
+            store.updateReading(opened)
         }
     }
 
     /// The prepared book is now actually being read.
     func markOpened() {
-        book.lastOpened = Date()
+        isReading = true
+        lastTurn = Date()
+        book.lastOpened = lastTurn
         store.select(book.id)
-        store.update(book)
+        store.updateReading(book)
     }
 
     var isPDF: Bool { if case .pdf = content { return true }; return false }
@@ -128,22 +157,23 @@ final class ReaderSession: ObservableObject {
 
     // MARK: - Landing on a page
 
-    func didLand(chapter: Int, page: Int, startOffset: Int, endOffset: Int) {
-        let now = Date()
-        ReadingClock.add(seconds: min(180, now.timeIntervalSince(lastTurn)))
-        lastTurn = now
-
-        visibleChapter = chapter
-        book.position = ReadingPosition(chapter: chapter, offset: startOffset)
-        book.progress = progress(for: book.position)
-        if book.progress > 0.985 { book.finished = true }
-        book.lastOpened = now
-        leftPageNumber = pageNumber(chapter: chapter, page: page)
-        book.pageNumber = leftPageNumber
-        isBookmarked = book.bookmarks.contains { b in
-            b.position.chapter == chapter && b.position.offset >= startOffset && b.position.offset < max(endOffset, startOffset + 1)
+    func didLand(chapter: Int, page: Int, startOffset: Int, endOffset: Int, atEnd: Bool) {
+        countTime()
+        var b = book
+        b.position = ReadingPosition(chapter: chapter, offset: startOffset)
+        b.progress = atEnd ? 1 : progress(for: b.position)
+        if b.progress > 0.985 { b.finished = true }
+        b.lastOpened = lastTurn
+        let number = pageNumber(chapter: chapter, page: page)
+        b.pageNumber = number
+        book = b
+        if visibleChapter != chapter { visibleChapter = chapter }
+        if leftPageNumber != number { leftPageNumber = number }
+        let marked = b.bookmarks.contains { m in
+            m.position.chapter == chapter && m.position.offset >= startOffset && m.position.offset < max(endOffset, startOffset + 1)
         }
-        store.update(book)
+        if isBookmarked != marked { isBookmarked = marked }
+        storeSoon()
     }
 
     func progress(for p: ReadingPosition) -> Double {
@@ -194,7 +224,7 @@ final class ReaderSession: ObservableObject {
                                            snippet: snippet(chapter: visible.chapter, offset: visible.start)))
             isBookmarked = true
         }
-        store.update(book)
+        storeNow()
         pages?.refreshDecorations()
         UIImpactFeedbackGenerator(style: .soft).impactOccurred()
     }
@@ -222,14 +252,14 @@ final class ReaderSession: ObservableObject {
         book.highlights.append(Highlight(chapter: chapter, location: merged.location, length: merged.length,
                                          text: fullText.trimmingCharacters(in: .whitespacesAndNewlines), color: color))
         highlightColor = color
-        store.update(book)
+        storeNow()
         pages?.reapplyHighlights(chapter: chapter)
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
 
     func removeHighlights(chapter: Int, touching range: NSRange) {
         book.highlights.removeAll { $0.chapter == chapter && NSIntersectionRange($0.range, NSRange(location: range.location, length: max(1, range.length))).length > 0 }
-        store.update(book)
+        storeNow()
         pages?.reapplyHighlights(chapter: chapter)
     }
 
@@ -250,10 +280,17 @@ final class ReaderSession: ObservableObject {
 
     /// The app went to the background: count the time and save, but keep the book open.
     func pause() {
-        ReadingClock.add(seconds: min(180, Date().timeIntervalSince(lastTurn)))
-        lastTurn = Date()
-        store.update(book)
+        countTime()
+        isReading = false
+        storeNow()
         store.saveNow()
+    }
+
+    /// Back from the background with the pages showing.
+    func resume() {
+        guard pages != nil else { return }
+        isReading = true
+        lastTurn = Date()
     }
 
     /// The Duo's hinge moved. Pages bow and darken as it folds and flatten as it opens.
@@ -262,11 +299,8 @@ final class ReaderSession: ObservableObject {
         updatePaperback(openness: openness, fullyOpen: fullyOpen)
         let stand = !fullyOpen && openness > 0.3 && openness < 0.85
         if stand != standing { withAnimation(.spring(response: 0.45, dampingFraction: 0.85)) { standing = stand } }
-        if paperback, !fullyOpen {
-            // Reading like a paperback: keep the pages clean and squared to the angle.
-            pages?.setPaperback(lean: CGFloat((1 - openness) * .pi / 2))
-        } else if !fullyOpen {
-            pages?.setOpenness(CGFloat(openness))
+        if !fullyOpen {
+            if !paperback { pages?.setOpenness(CGFloat(openness)) }
         } else if !wasFullyOpen {
             pages?.setOpenness(1)
         }
@@ -290,21 +324,23 @@ final class ReaderSession: ObservableObject {
         if paperback {
             if fullyOpen || openness < 0.38 || openness > 0.93 || !enabled || !spread {
                 paperback = false
-                pages?.setPaperback(lean: nil)
-                if !fullyOpen { pages?.setOpenness(CGFloat(openness)) }
+                // The pages ease from flat back into following the hinge.
             }
             return
         }
         let inRange = !fullyOpen && openness >= 0.45 && openness <= 0.88 && enabled && spread
         if inRange {
-            guard paperbackPending == nil else { return }
+            // Only once the Duo is held still: moving it starts the wait again.
+            if paperbackPending != nil, abs(openness - paperbackRest) < 0.012 { return }
+            paperbackPending?.cancel()
+            paperbackRest = openness
             let work = DispatchWorkItem { [weak self] in
                 guard let self else { return }
                 self.paperbackPending = nil
                 guard let current = self.hingeOpenness, current >= 0.42, current <= 0.9 else { return }
                 self.paperback = true
                 withAnimation(.easeOut(duration: 0.2)) { self.showControls = false }
-                self.pages?.setPaperback(lean: CGFloat((1 - current) * .pi / 2))
+                self.pages?.animateOpenness(to: 1, duration: 0.35)
                 UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.6)
             }
             paperbackPending = work
@@ -328,18 +364,21 @@ final class ReaderSession: ObservableObject {
     /// to turn, so keep the place here.
     func narratorReached(chapter: Int, offset: Int) {
         guard pages == nil else { return }
+        countTime()
         visibleChapter = chapter
         book.position = ReadingPosition(chapter: chapter, offset: offset)
         book.progress = progress(for: book.position)
         book.lastOpened = Date()
-        store.update(book)
+        storeNow()
     }
 
     func close() {
         narrator.stop()
-        ReadingClock.add(seconds: min(180, Date().timeIntervalSince(lastTurn)))
+        countTime()
+        isReading = false
+        paperbackPending?.cancel()
         countGeneration += 1
-        store.update(book)
+        storeNow()
         store.saveNow()
     }
 
@@ -348,9 +387,16 @@ final class ReaderSession: ObservableObject {
     func countAllPages(geometry: PageGeometry, spread: Bool) {
         countGeneration += 1
         let generation = countGeneration
-        let key = "\(style.layoutKey)|\(Int(geometry.page.width))x\(Int(geometry.page.height))|\(spread)"
+        // Bump "p2" when the layout rules change, so old counts are thrown away.
+        let system = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
+        let key = "p2|\(system)|\(style.layoutKey)|\(Int(geometry.textSize.width))x\(Int(geometry.textSize.height))|\(spread)"
         if isPDF, case .pdf(let doc) = content {
             chapterPageCounts = [spread && doc.pageCount % 2 == 1 ? doc.pageCount + 1 : doc.pageCount]
+            return
+        }
+        if book.pagesStyleKey == key, let saved = book.chapterPages, saved.count == chapterCount {
+            // Counted before at this size: page numbers are ready at once.
+            finishCount(saved, key: key)
             return
         }
         chapterPageCounts = Array(repeating: nil, count: chapterCount)
@@ -360,26 +406,34 @@ final class ReaderSession: ObservableObject {
         let size = geometry.textSize
         Task.detached(priority: .utility) { [weak self] in
             let setter = Typesetter(style: style, accent: accent, textHeight: size.height)
-            for (i, ch) in chapters.enumerated() {
-                let n = ChapterLayout.countPages(chapter: setter.build(ch), size: size, padToEven: spread)
-                let stillCurrent = await MainActor.run { () -> Bool in
-                    guard let self, self.countGeneration == generation, i < self.chapterPageCounts.count else { return false }
-                    self.chapterPageCounts[i] = n
-                    return true
-                }
+            var counts: [Int] = []
+            for ch in chapters {
+                let stillCurrent = await MainActor.run { () -> Bool in self?.countGeneration == generation }
                 if !stillCurrent { return }
+                counts.append(autoreleasepool {
+                    ChapterLayout.countPages(chapter: setter.build(ch), size: size, padToEven: spread)
+                })
             }
+            let result = counts
             await MainActor.run {
                 guard let self, self.countGeneration == generation else { return }
-                self.book.totalPages = self.totalPages
-                self.book.pagesStyleKey = key
-                if let v = self.pages?.visibleRange() {
-                    self.leftPageNumber = self.pageNumber(chapter: v.chapter, page: v.page)
-                    self.book.pageNumber = self.leftPageNumber
-                }
-                self.store.update(self.book)
-                self.pages?.refreshDecorations()
+                self.finishCount(result, key: key)
             }
         }
+    }
+
+    private func finishCount(_ counts: [Int], key: String) {
+        chapterPageCounts = counts
+        var b = book
+        b.totalPages = totalPages
+        b.pagesStyleKey = key
+        b.chapterPages = counts
+        if let v = pages?.visibleRange() {
+            leftPageNumber = pageNumber(chapter: v.chapter, page: v.page)
+            b.pageNumber = leftPageNumber
+        }
+        book = b
+        storeSoon()
+        pages?.refreshDecorations()
     }
 }

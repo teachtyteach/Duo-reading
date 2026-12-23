@@ -47,6 +47,8 @@ struct GetBooksView: View {
     @State private var failed = false
     @State private var downloading: Set<Int> = []
     @State private var heading = "Most read"
+    @State private var problem: String?
+    @State private var latest: URL?
 
     private let columns = [GridItem(.adaptive(minimum: 132, maximum: 170), spacing: 26, alignment: .top)]
 
@@ -116,6 +118,11 @@ struct GetBooksView: View {
             .toolbarBackground(.hidden, for: .navigationBar)
         }
         .preferredColorScheme(.dark)
+        .alert("Couldn’t get this book", isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(problem ?? "")
+        }
         .task { if results.isEmpty { await load(popular: true) } }
     }
 
@@ -192,14 +199,17 @@ struct GetBooksView: View {
 
     private func fetch(_ url: URL?) async {
         guard let url else { return }
+        latest = url
         loading = true
         failed = false
-        defer { loading = false }
+        defer { if url == latest { loading = false } }
         do {
             let (data, _) = try await URLSession.shared.data(from: url)
             let page = try JSONDecoder().decode(GutendexPage.self, from: data)
+            guard url == latest else { return }   // a newer search has started
             results = page.results.filter { $0.epubURL != nil }
         } catch {
+            guard url == latest else { return }
             results = []
             failed = true
         }
@@ -214,6 +224,7 @@ struct GetBooksView: View {
             UINotificationFeedbackGenerator().notificationOccurred(.success)
         } catch {
             UINotificationFeedbackGenerator().notificationOccurred(.error)
+            problem = "“\(book.shortTitle)” didn’t download. Check your connection and try again."
         }
     }
 }

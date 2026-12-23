@@ -59,6 +59,7 @@ struct ZipArchive {
 
     func data(_ path: String) -> Data? {
         guard let e = entry(path) else { return nil }
+        guard e.size < 300_000_000 else { return nil }
         let h = e.localOffset
         guard h + 30 <= bytes.count, u32(h) == 0x0403_4b50 else { return nil }
         let start = h + 30 + Int(u16(h + 26)) + Int(u16(h + 28))

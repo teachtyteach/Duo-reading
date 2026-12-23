@@ -32,7 +32,7 @@ struct CoverPickerView: View {
                                     option("Choose from Photos", symbol: "photo")
                                 }
                                 if store.hasOriginalCover(book.id) {
-                                    Button { store.restoreOriginalCover(book.id); done() } label: {
+                                    Button { Task { await store.restoreOriginalCover(book.id); done() } } label: {
                                         option("Use original cover", symbol: "arrow.uturn.backward")
                                     }
                                 }
@@ -91,7 +91,7 @@ struct CoverPickerView: View {
             guard let item else { return }
             Task {
                 if let data = try? await item.loadTransferable(type: Data.self), let image = UIImage(data: data) {
-                    store.setCover(image, for: book.id)
+                    await store.setCover(image, for: book.id)
                     done()
                 }
             }
@@ -145,7 +145,7 @@ struct CoverPickerView: View {
         applying = c.id
         defer { applying = nil }
         if let image = await CoverFinder.download(c.fullURL) {
-            store.setCover(image, for: book.id)
+            await store.setCover(image, for: book.id)
             done()
         } else {
             UINotificationFeedbackGenerator().notificationOccurred(.error)

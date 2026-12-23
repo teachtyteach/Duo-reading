@@ -15,15 +15,26 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
     private var flip: Flip?
     private var displayLink: CADisplayLink?
     private(set) var openness: CGFloat = 1
-    /// Held half-open like a paperback: how far each half leans back from flat (radians), or nil.
-    private(set) var paperbackLean: CGFloat?
     private var opennessLink: CADisplayLink?
+    /// Where the hinge is. The pages glide after it, so uneven hinge readings don't show.
+    private var hingeTarget: CGFloat?
     private var opennessAnim: (curve: (Double) -> CGFloat, start: CFTimeInterval, duration: Double, done: (() -> Void)?)?
     private var geometry: PageGeometry?
     private var layouts: [Int: ChapterLayout] = [:]
     private var pageCache: [PageKey: PageViewController] = [:]
     private var builtSize: CGSize = .zero
     private var builtStyleKey = ""
+    /// The exact place you turned to. Changing the text size keeps coming back to it, so your
+    /// place doesn't creep backward a little with every change.
+    private var anchor: (Int, Int)?
+
+    // Neighboring chapters are laid out in the background, before you reach them.
+    private let layoutQueue = DispatchQueue(label: "duo.layout", qos: .userInitiated)
+    private var preparing: Set<Int> = []
+    private var layoutGeneration = 0
+    private var warmWork: DispatchWorkItem?
+    private let softTap = UIImpactFeedbackGenerator(style: .soft)
+    private let pageTick = UISelectionFeedbackGenerator()
 
     struct PageKey: Hashable { let chapter: Int; let page: Int }
 
@@ -73,18 +84,18 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
     private func rebuild() {
         guard let session else { return }
         cancelFlip()
-        let keep = currentPosition() ?? (session.book.position.chapter, session.book.position.offset)
+        let keep = anchor ?? currentPosition() ?? (session.book.position.chapter, session.book.position.offset)
         geometry = PageGeometry.make(container: builtSize, spread: spread, margin: session.style.margin,
                                      safeTop: view.safeAreaInsets.top)
         builtStyleKey = session.style.layoutKey
-        layouts = [:]
-        pageCache = [:]
+        dropLayouts()
         view.backgroundColor = session.style.theme.paper
 
         visible.forEach { $0.view.removeFromSuperview() }
         visible = []
 
         show(chapter: keep.0, page: nil, offset: keep.1)
+        anchor = keep
         if let geometry { session.countAllPages(geometry: geometry, spread: spread) }
 
         // Opening: the pages start bowed into the spine and settle flat.
@@ -97,7 +108,7 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
             }
         } else if let hinge = session.hingeOpenness {
             session.wantsOpeningAnimation = false
-            applyOpenness(CGFloat(hinge))
+            applyOpenness(session.paperback ? 1 : CGFloat(hinge))
         }
     }
 
@@ -110,11 +121,104 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
         }
         // Colors only: rebuild the text in place.
         cancelFlip()
-        let keep = currentPosition() ?? (session.book.position.chapter, session.book.position.offset)
-        layouts = [:]
-        pageCache = [:]
+        let keep = anchor ?? currentPosition() ?? (session.book.position.chapter, session.book.position.offset)
+        dropLayouts()
         view.backgroundColor = session.style.theme.paper
         show(chapter: keep.0, page: nil, offset: keep.1)
+        anchor = keep
+    }
+
+    private func dropLayouts() {
+        layoutGeneration += 1
+        preparing = []
+        layouts = [:]
+        pageCache = [:]
+        spoken = nil
+    }
+
+    /// Lays out a chapter in the background so turning into it doesn't stutter.
+    private func prepare(_ chapter: Int) {
+        guard let session, let geometry, !session.isPDF, chapter >= 0, chapter < session.chapterCount,
+              layouts[chapter] == nil, !preparing.contains(chapter) else { return }
+        preparing.insert(chapter)
+        let generation = layoutGeneration
+        let setter = Typesetter(style: session.style, accent: session.accent, textHeight: geometry.textSize.height)
+        let content = session.chapters[chapter]
+        let highlights = session.highlights(in: chapter)
+        let size = geometry.textSize, pad = spread
+        layoutQueue.async { [weak self] in
+            let made = ChapterLayout(chapter: setter.build(content, highlights: highlights), size: size, padToEven: pad)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.layoutGeneration == generation else { return }
+                self.preparing.remove(chapter)
+                guard self.layouts[chapter] == nil, let here = self.visible.first?.key.chapter, abs(here - chapter) <= 2 else { return }
+                self.layouts[chapter] = made
+                if self.session?.highlights(in: chapter) != highlights { self.reapplyHighlights(chapter: chapter) }
+                self.warmNeighbors()
+            }
+        }
+    }
+
+    /// The next and previous pages that are already laid out (never forces a layout).
+    private func peek(after key: PageKey) -> PageKey? {
+        guard let session else { return nil }
+        if session.isPDF { return self.key(after: key) }
+        guard let l = layouts[key.chapter] else { return nil }
+        if key.page + 1 < l.pageCount { return PageKey(chapter: key.chapter, page: key.page + 1) }
+        return layouts[key.chapter + 1] == nil ? nil : PageKey(chapter: key.chapter + 1, page: 0)
+    }
+
+    private func peek(before key: PageKey) -> PageKey? {
+        guard let session else { return nil }
+        if session.isPDF { return self.key(before: key) }
+        if key.page > 0 { return PageKey(chapter: key.chapter, page: key.page - 1) }
+        guard let l = layouts[key.chapter - 1] else { return nil }
+        return PageKey(chapter: key.chapter - 1, page: l.pageCount - 1)
+    }
+
+    /// Shortly after a turn, gets the pages on either side ready, one at a time.
+    private func warmNeighbors(after delay: Double = 0.12) {
+        warmWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.warmNext() }
+        warmWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func warmNext() {
+        guard flip == nil, let first = visible.first, let last = visible.last else { return }
+        var wanted: [PageKey] = []
+        var forward = last.key, backward = first.key
+        for _ in 0..<(spread ? 2 : 1) {
+            if let n = peek(after: forward) { wanted.append(n); forward = n }
+        }
+        for _ in 0..<(spread ? 2 : 1) {
+            if let n = peek(before: backward) { wanted.append(n); backward = n }
+        }
+        if let next = wanted.first(where: { pageCache[$0] == nil }) {
+            pageController(next)?.warm(size: slot(0).size)
+            warmNeighbors(after: 0.03)
+        } else {
+            trimCache()
+        }
+    }
+
+    /// Lets go of pages you've moved away from. (They used to pile up for the whole chapter.)
+    private func trimCache() {
+        guard let first = visible.first else { return }
+        let chapter = first.key.chapter, page = first.key.page
+        let before = layouts[chapter - 1]?.pageCount ?? 0
+        let showing = visible.map(\.key)
+        for key in Array(pageCache.keys) where !showing.contains(key) {
+            let near: Bool
+            switch key.chapter - chapter {
+            case 0: near = abs(key.page - page) <= 5
+            case 1: near = key.page <= 1
+            case -1: near = key.page >= before - 2
+            default: near = false
+            }
+            if !near { pageCache[key] = nil }
+        }
+        for key in Array(layouts.keys) where abs(key - chapter) > 2 { layouts[key] = nil }
     }
 
     func layout(_ chapter: Int) -> ChapterLayout? {
@@ -156,6 +260,7 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
             vc.pdfPage = key.page < doc.pageCount ? doc.page(at: key.page) : nil
         } else if let l = layout(key.chapter), key.page < l.realPageCount {
             vc.container = l.containers[key.page]
+            vc.layoutOwner = l
             vc.textDelegate = self
             if key.page == 0 { vc.dropCap = l.dropCap }
             // Faint ink from the other side of the leaf, as in a real book.
@@ -206,6 +311,7 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
         let format = UIGraphicsImageRendererFormat()
         format.opaque = false
         format.scale = min(2, UIScreen.main.scale)
+        format.preferredRange = .standard
         return UIGraphicsImageRenderer(size: geometry.textSize, format: format).image { _ in
             l.manager.drawGlyphs(forGlyphRange: glyphs, at: .zero)
         }
@@ -244,10 +350,9 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
 
     /// Follows the hinge directly.
     func setOpenness(_ value: CGFloat) {
-        opennessLink?.invalidate()
-        opennessLink = nil
         opennessAnim = nil
-        applyOpenness(value)
+        hingeTarget = max(0, min(1, value))
+        startOpennessLink()
     }
 
     /// Eases the pages open or closed (when the hinge isn't driving it).
@@ -256,22 +361,6 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
         run(duration: duration, done: done) { t in
             from + (target - from) * CGFloat(1 - pow(1 - t, 3))
         }
-    }
-
-    // MARK: - Paperback
-
-    /// Reading with the Duo half-open in your hands. The paper stops bending and darkening,
-    /// and each page is drawn tilted toward you so it reads square at that angle: larger at the
-    /// spine (which is farther from your eyes), smaller at the outer edge.
-    func setPaperback(lean: CGFloat?) {
-        paperbackLean = lean
-        if lean != nil { applyOpenness(1) }
-        applyPaperback()
-    }
-
-    /// Pages lie flat and square in paperback mode (no tilt or warp, which read as broken).
-    private func applyPaperback() {
-        for vc in visible { vc.view.layer.transform = CATransform3DIdentity }
     }
 
     /// Bends the pages partway and back, to try the fold settings without folding.
@@ -283,36 +372,59 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
 
     /// The paper settling once the Duo lies flat: a small give, then still.
     func settleBounce() {
+        let gap = Double(1 - openness)      // start from wherever the pages are now
         run(duration: 0.7, done: nil) { t in
-            1 - CGFloat(0.07 * exp(-t * 6) * abs(sin(t * 13)))
+            1 - CGFloat(gap * exp(-t * 12) + 0.07 * exp(-t * 6) * abs(sin(t * 13)))
         }
     }
 
     private func run(duration: Double, done: (() -> Void)?, curve: @escaping (Double) -> CGFloat) {
-        opennessLink?.invalidate()
+        hingeTarget = nil
         opennessAnim = (curve, CACurrentMediaTime(), duration, done)
+        startOpennessLink()
+    }
+
+    private func startOpennessLink() {
+        guard opennessLink == nil else { return }
         let link = CADisplayLink(target: self, selector: #selector(opennessStep(_:)))
         link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
         link.add(to: .main, forMode: .common)
         opennessLink = link
     }
 
+    private func stopOpennessLink() {
+        opennessLink?.invalidate()
+        opennessLink = nil
+    }
+
     @objc private func opennessStep(_ link: CADisplayLink) {
-        guard let a = opennessAnim else { link.invalidate(); opennessLink = nil; return }
-        let t = min(1, (CACurrentMediaTime() - a.start) / max(0.01, a.duration))
-        applyOpenness(a.curve(t))
-        if t >= 1 {
-            link.invalidate()
-            opennessLink = nil
-            opennessAnim = nil
-            a.done?()
+        if let a = opennessAnim {
+            let t = min(1, (CACurrentMediaTime() - a.start) / max(0.01, a.duration))
+            applyOpenness(t >= 1 ? a.curve(1) : a.curve(t))
+            if t >= 1 {
+                opennessAnim = nil
+                stopOpennessLink()
+                a.done?()
+            }
+        } else if let target = hingeTarget {
+            let dt = max(1.0 / 240, min(1.0 / 30, link.targetTimestamp - link.timestamp))
+            let gap = target - openness
+            if abs(gap) < 0.002 {
+                applyOpenness(target)
+                hingeTarget = nil
+                stopOpennessLink()
+            } else {
+                applyOpenness(openness + gap * CGFloat(1 - exp(-dt * 30)))
+            }
+        } else {
+            stopOpennessLink()
         }
     }
 
     private func applyOpenness(_ value: CGFloat) {
-        openness = paperbackLean == nil ? max(0, min(1, value)) : 1
-        for vc in pageCache.values { vc.openness = openness }
-        for vc in visible { vc.openness = openness }
+        openness = max(0, min(1, value))
+        for vc in pageCache.values where vc.openness != openness { vc.openness = openness }
+        for vc in visible where vc.openness != openness { vc.openness = openness }
     }
 
     func refreshDecorations() {
@@ -383,9 +495,9 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
         for (i, vc) in pages.enumerated() {
             place(vc, in: stage, frame: slot(i))
             vc.dim = 0
+            if openness < 1 { vc.openness = openness }   // bend a page that arrives while half-open
         }
         visible = pages
-        applyPaperback()
     }
 
     private func slot(_ index: Int) -> CGRect {
@@ -444,7 +556,6 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
     private func beginFlip(forward: Bool) -> Bool {
         guard flip == nil, let session, !visible.isEmpty else { return false }
         clearSelection()
-        visible.forEach { $0.view.layer.transform = CATransform3DIdentity }
         let b = stage.bounds
         let pageWidth = spread ? b.width - (b.width / 2).rounded(.down) : b.width
         let spineX = spread ? (b.width / 2).rounded(.down) : 0
@@ -558,7 +669,7 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
 
         // A soft tick as the page passes upright and every so often while dragging.
         if abs(p - f.lastTick) > 0.14 {
-            UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.25 + 0.25 * Double(lift))
+            softTap.impactOccurred(intensity: 0.25 + 0.25 * lift)
             f.lastTick = p
         }
     }
@@ -602,26 +713,26 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
         flip = nil
         lay(keep)
         if completed {
-            UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.6)
+            softTap.impactOccurred(intensity: 0.6)
             landed()
         }
     }
 
+    /// Lands the leaf at once: where it was heading, or back where it started.
     private func cancelFlip() {
         guard let f = flip else { return }
         displayLink?.invalidate()
         displayLink = nil
-        finish(f, completed: false)
+        finish(f, completed: f.goal.map { ($0 == 1) == f.forward } ?? false)
     }
 
     func turn(forward: Bool) {
         if let f = flip {
-            // Already turning: hurry it along.
-            settle(f, to: f.forward ? 1 : 0)
-            return
+            guard f.goal != nil else { return }   // a finger is holding the page
+            cancelFlip()                          // land it now, so quick taps each turn a page
         }
         guard beginFlip(forward: forward), let f = flip else { return bump() }
-        UISelectionFeedbackGenerator().selectionChanged()
+        pageTick.selectionChanged()
         settle(f, to: forward ? 1 : 0)
     }
 
@@ -630,7 +741,9 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
         let tx = g.translation(in: stage).x
         switch g.state {
         case .began:
+            if flip?.goal != nil { cancelFlip() }   // swiping again while a page is still landing
             guard flip == nil else { return }
+            softTap.prepare()
             let forward = g.velocity(in: stage).x < 0
             if !beginFlip(forward: forward) { bump() }
         case .changed:
@@ -671,11 +784,15 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
             start = l.start(of: key.page)
             end = l.end(of: (visible.last?.key.page) ?? key.page)
         }
-        session.didLand(chapter: key.chapter, page: key.page, startOffset: start, endOffset: end)
-        // Get the next chapter ready before it's needed.
-        if !session.isPDF, let l = layouts[key.chapter], key.page + 4 >= l.pageCount {
-            DispatchQueue.main.async { [weak self] in _ = self?.layout(key.chapter + 1) }
+        let atEnd = (key.page > 0 || key.chapter > 0) && visible.last.map { self.key(after: $0.key) == nil } == true
+        anchor = (key.chapter, start)
+        session.didLand(chapter: key.chapter, page: key.page, startOffset: start, endOffset: end, atEnd: atEnd)
+        // Get what's around this page ready before it's needed.
+        if !session.isPDF {
+            prepare(key.chapter + 1)
+            if key.page < 6 { prepare(key.chapter - 1) }
         }
+        warmNeighbors()
     }
 
     func currentPosition() -> (Int, Int)? {
@@ -709,6 +826,13 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
         true
+    }
+
+    /// Only sideways drags turn pages; up and down (like the Home swipe) doesn't.
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard let pan, gestureRecognizer === pan else { return true }
+        let v = pan.velocity(in: view)
+        return abs(v.x) > abs(v.y)
     }
 
     /// Clears any selected text. Returns true if something was selected.
@@ -789,6 +913,8 @@ final class PageViewController: UIViewController {
 
     var theme: ReaderTheme = ReaderTheme.all[0]
     var container: NSTextContainer?
+    /// Keeps the chapter's text alive for as long as this page is showing it.
+    var layoutOwner: ChapterLayout?
     weak var textDelegate: UITextViewDelegate?
     var pdfPage: PDFPage?
     var runningHead: String?
@@ -943,6 +1069,18 @@ final class PageViewController: UIViewController {
         }
     }
 
+    private static func drawNow(_ layer: CALayer) {
+        layer.displayIfNeeded()
+        layer.sublayers?.forEach { drawNow($0) }
+    }
+
+    /// Lays the page out before it's needed.
+    func warm(size: CGSize) {
+        guard view.superview == nil else { return }
+        view.frame = CGRect(origin: .zero, size: size)
+        view.layoutIfNeeded()
+    }
+
     /// Bends the page: flat away from the spine, curving ever more steeply into it.
     func applyBend() {
         guard isViewLoaded, spread else { return }
@@ -952,7 +1090,12 @@ final class PageViewController: UIViewController {
         defer { CATransaction.commit() }
         guard bend > 0.015 else {
             bendLayer.isHidden = true
-            bendSnapshot = nil
+            if bendSnapshot != nil {
+                // Let go of the big picture of the page, not just the reference to it.
+                bendSnapshot = nil
+                bendStrips.forEach { $0.image.removeFromSuperlayer() }
+                bendStrips = []
+            }
             return
         }
         let b = view.bounds
@@ -960,8 +1103,13 @@ final class PageViewController: UIViewController {
             // Photograph the flat page once; while bent we show the strips instead.
             bendLayer.isHidden = true
             foldShade.isHidden = true
+            // Make sure a page that only just arrived has drawn its text and headings.
+            view.layoutIfNeeded()
+            Self.drawNow(view.layer)
             let format = UIGraphicsImageRendererFormat()
             format.scale = UIScreen.main.scale
+            format.preferredRange = .standard
+            format.opaque = true
             let image = UIGraphicsImageRenderer(bounds: b, format: format).image { ctx in
                 view.layer.render(in: ctx.cgContext)
             }
@@ -1124,26 +1272,48 @@ final class PDFPageDrawingView: UIView {
         self.page = page
         super.init(frame: .zero)
         backgroundColor = .clear
-        contentMode = .redraw
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    override func draw(_ rect: CGRect) {
-        guard let ctx = UIGraphicsGetCurrentContext() else { return }
-        let box = page.bounds(for: .cropBox)
-        guard box.width > 0, box.height > 0 else { return }
-        let scale = min(bounds.width / box.width, bounds.height / box.height)
-        let w = box.width * scale, h = box.height * scale
-        let origin = CGPoint(x: (bounds.width - w) / 2, y: (bounds.height - h) / 2)
-        UIColor.white.setFill()
-        ctx.fill(CGRect(x: origin.x, y: origin.y, width: w, height: h))
-        ctx.saveGState()
-        ctx.translateBy(x: origin.x, y: origin.y + h)
-        ctx.scaleBy(x: scale, y: -scale)
-        ctx.translateBy(x: -box.minX, y: -box.minY)
-        page.draw(with: .cropBox, to: ctx)
-        ctx.restoreGState()
+    private static let queue = DispatchQueue(label: "duo.pdf", qos: .userInitiated)
+    private var drawnSize = CGSize.zero
+
+    /// Pages are drawn in the background, so a heavy PDF page can't freeze a turn.
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let size = bounds.size
+        guard size.width > 10, size.height > 10, size != drawnSize else { return }
+        drawnSize = size
+        let page = self.page, scale = UIScreen.main.scale
+        Self.queue.async { [weak self] in
+            let image = PDFPageDrawingView.render(page, size: size, scale: scale)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.drawnSize == size else { return }
+                self.layer.contentsScale = scale
+                self.layer.contents = image.cgImage
+            }
+        }
+    }
+
+    nonisolated private static func render(_ page: PDFPage, size: CGSize, scale screenScale: CGFloat) -> UIImage {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = screenScale
+        format.preferredRange = .standard
+        return UIGraphicsImageRenderer(size: size, format: format).image { context in
+            let ctx = context.cgContext
+            let box = page.bounds(for: .cropBox)
+            guard box.width > 0, box.height > 0 else { return }
+            let scale = min(size.width / box.width, size.height / box.height)
+            let w = box.width * scale, h = box.height * scale
+            let origin = CGPoint(x: (size.width - w) / 2, y: (size.height - h) / 2)
+            UIColor.white.setFill()
+            ctx.fill(CGRect(x: origin.x, y: origin.y, width: w, height: h))
+            ctx.translateBy(x: origin.x, y: origin.y + h)
+            ctx.scaleBy(x: scale, y: -scale)
+            ctx.translateBy(x: -box.minX, y: -box.minY)
+            page.draw(with: .cropBox, to: ctx)
+        }
     }
 }
 

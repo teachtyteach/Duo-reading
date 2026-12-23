@@ -198,10 +198,12 @@ struct BookCover: View {
     let book: BookRecord
     var footer: String? = nil
     var shimmer = false
+    /// How tall it's shown, to load the art at the right size.
+    var height: CGFloat = 400
     @EnvironmentObject private var store: LibraryStore
 
     var body: some View {
-        if let image = store.coverImage(for: book) {
+        if let image = store.coverImage(for: book, size: height < 170 ? .small : .large) {
             Image(uiImage: image)
                 .resizable()
                 .aspectRatio(contentMode: .fill)
@@ -209,8 +211,54 @@ struct BookCover: View {
         } else if shimmer {
             ShimmerCover(book: book, footer: footer)
         } else {
-            GeneratedCover(book: book, footer: footer)
+            StillCover(book: book)
         }
+    }
+}
+
+/// A drawn cover that isn't moving, kept as a finished picture. Drawing every tiny pattern again
+/// for each frame is what made the shelf heavy to scroll.
+struct StillCover: View {
+    let book: BookRecord
+    @Environment(\.displayScale) private var displayScale
+    @State private var made = ""
+
+    var body: some View {
+        GeometryReader { geo in
+            let key = "\(book.id)|\(book.title)|\(book.clothHex)|\(Int(geo.size.width))x\(Int(geo.size.height))"
+            ZStack {
+                if let picture = CoverPress.picture(key) {
+                    Image(uiImage: picture).resizable()
+                } else {
+                    GeneratedCover(book: book)
+                }
+            }
+            .id(made == key)
+            .task(id: key) {
+                guard CoverPress.picture(key) == nil, geo.size.width > 4, geo.size.height > 4 else { return }
+                CoverPress.make(book, size: geo.size, scale: displayScale, key: key)
+                made = key
+            }
+        }
+    }
+}
+
+@MainActor
+enum CoverPress {
+    private static let cache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.totalCostLimit = 60 * 1024 * 1024
+        return c
+    }()
+
+    static func picture(_ key: String) -> UIImage? { cache.object(forKey: key as NSString) }
+
+    static func make(_ book: BookRecord, size: CGSize, scale: CGFloat, key: String) {
+        let renderer = ImageRenderer(content: GeneratedCover(book: book).frame(width: size.width, height: size.height))
+        renderer.scale = scale
+        renderer.isOpaque = true
+        guard let image = renderer.uiImage else { return }
+        cache.setObject(image, forKey: key as NSString, cost: Int(size.width * size.height * scale * scale) * 4)
     }
 }
 
@@ -230,8 +278,12 @@ final class Tilt: ObservableObject {
         motion.startDeviceMotionUpdates(to: .main) { [weak self] data, _ in
             guard let data else { return }
             MainActor.assumeIsolated {
-                self?.x = max(-1, min(1, data.attitude.roll / 0.5))
-                self?.y = max(-1, min(1, (data.attitude.pitch - 0.7) / 0.5))
+                guard let self else { return }
+                let x = max(-1, min(1, data.attitude.roll / 0.5))
+                let y = max(-1, min(1, (data.attitude.pitch - 0.7) / 0.5))
+                // Held still, nothing needs redrawing.
+                if abs(x - self.x) > 0.012 { self.x = x }
+                if abs(y - self.y) > 0.012 { self.y = y }
             }
         }
     }
@@ -295,7 +347,7 @@ struct Book3D: View {
 
     /// Real cover art keeps its own shape, so nothing gets cropped. Drawn covers are 2:3.
     private var aspect: CGFloat {
-        guard let size = store.coverImage(for: book)?.size, size.height > 0 else { return 0.667 }
+        guard let size = store.coverImage(for: book, size: .small)?.size, size.height > 0 else { return 0.667 }
         return min(0.8, max(0.55, size.width / size.height))
     }
 
@@ -304,7 +356,7 @@ struct Book3D: View {
         let edge = max(3, (height * 0.022).rounded())
         HStack(spacing: 0) {
             ZStack(alignment: .leading) {
-                BookCover(book: book, shimmer: shimmer)
+                BookCover(book: book, shimmer: shimmer, height: height)
                     .frame(width: w, height: height)
                     .clipped()
                 // Spine crease.

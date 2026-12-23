@@ -331,12 +331,24 @@ struct FullCover: View {
         GeometryReader { geo in
             ZStack(alignment: .bottom) {
                 if let image = store.coverImage(for: book) {
-                    Image(uiImage: image)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                        .frame(width: geo.size.width, height: geo.size.height)
-                        .clipped()
-                        .overlay { if active { Sheen() } }
+                    // The whole cover, never cropped. Any space around it is filled with a
+                    // soft blur of the same art.
+                    ZStack {
+                        if let wash = store.backdrop(for: book) {
+                            Image(uiImage: wash)
+                                .resizable()
+                                .aspectRatio(contentMode: .fill)
+                                .frame(width: geo.size.width, height: geo.size.height)
+                                .clipped()
+                                .overlay(Color.black.opacity(0.25))
+                        }
+                        Image(uiImage: image)
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .overlay { if active { Sheen() } }
+                            .shadow(color: .black.opacity(0.35), radius: 8)
+                            .frame(width: geo.size.width, height: geo.size.height)
+                    }
                     // Real cover art stays untouched; your place sits on a small glass tab.
                     if let whereLine {
                         HStack(spacing: 8) {

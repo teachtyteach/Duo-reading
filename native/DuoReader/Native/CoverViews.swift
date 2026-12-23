@@ -291,9 +291,16 @@ struct Book3D: View {
     let book: BookRecord
     let height: CGFloat
     var shimmer = false
+    @EnvironmentObject private var store: LibraryStore
+
+    /// Real cover art keeps its own shape, so nothing gets cropped. Drawn covers are 2:3.
+    private var aspect: CGFloat {
+        guard let size = store.coverImage(for: book)?.size, size.height > 0 else { return 0.667 }
+        return min(0.8, max(0.55, size.width / size.height))
+    }
 
     var body: some View {
-        let w = (height * 0.667).rounded()
+        let w = (height * aspect).rounded()
         let edge = max(3, (height * 0.022).rounded())
         HStack(spacing: 0) {
             ZStack(alignment: .leading) {

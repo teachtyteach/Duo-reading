@@ -78,7 +78,7 @@ struct OuterCoverView: View {
             withAnimation(.timingCurve(0.2, 0.7, 0.25, 1, duration: 0.75)) { landed = 1 }
             revealPlace()
         }
-        .preferredColorScheme(.dark)
+        .environment(\.colorScheme, .dark)
         .statusBarHidden(true)
     }
 
@@ -168,6 +168,17 @@ final class CoverPagerView: UIView, UIScrollViewDelegate {
     private var drawWork: DispatchWorkItem?
     private let tick = UISelectionFeedbackGenerator()
     private let gap: CGFloat = 16
+
+    /// The finished pictures of the covers in view, for the inner screen to pick up as you unfold.
+    private(set) static var onScreen: [String: UIImage] = [:]
+
+    private func put(_ image: UIImage, on i: Int) {
+        if tiles[i].image !== image { tiles[i].image = image }
+        guard abs(i - index) <= 1 else { return }
+        let near = Set(books.indices.filter { abs($0 - index) <= 1 }.map { books[$0].id })
+        Self.onScreen = Self.onScreen.filter { near.contains($0.key) }
+        Self.onScreen[books[i].id] = image
+    }
 
     private static let art: NSCache<NSString, UIImage> = {
         let c = NSCache<NSString, UIImage>()
@@ -279,7 +290,7 @@ final class CoverPagerView: UIView, UIScrollViewDelegate {
         guard let store else { return }
         let key = artKey(i)
         if let ready = Self.art.object(forKey: key as NSString) {
-            if tiles[i].image !== ready { tiles[i].image = ready }
+            put(ready, on: i)
             return
         }
         let book = books[i]
@@ -309,7 +320,7 @@ final class CoverPagerView: UIView, UIScrollViewDelegate {
                 guard let done else { return }
                 Self.art.setObject(done, forKey: key as NSString, cost: Int(size.width * size.height * scale * scale) * 4)
                 for j in self.tiles.indices where abs(j - self.index) <= 2 && self.artKey(j) == key {
-                    self.tiles[j].image = done
+                    self.put(done, on: j)
                 }
             }
         }

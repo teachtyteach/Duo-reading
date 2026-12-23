@@ -10,6 +10,8 @@ final class HingeBox {
     /// 0 closed … 1 flat. Nil until the Duo reports it.
     var openness: Double?
     var full = true
+    /// The app is on the outer screen.
+    var folded = false
 
     /// Pressing on the screen flexes the hinge a few degrees. That isn't folding, so the last
     /// stretch before flat counts as flat. Beyond it, the bend starts from nothing.
@@ -31,26 +33,45 @@ struct NativeRoot: View {
     @State private var hinge = HingeBox()
     /// Counts openings, so a slow book can't appear over one you opened after it.
     @State private var opening = 0
+    /// From folding shut until the inner screen has finished opening: the cover-to-pages picture is
+    /// in place and waiting, so it's there in the inner screen's very first frame.
+    @State private var unfolding = false
+    /// The library is only built once the opening has finished, to keep that moment free of work.
+    @State private var libraryReady = true
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         GeometryReader { geo in
             let size = geo.size
-            // The outer screen is 1398×2034 pixels (about 466×678 points); the inner one 2670×1878.
-            let folded = max(size.width, size.height) < 760 || Self.onOuterScreen()
-            let spread = size.width > size.height
+            let folded = InnerScreen.isFolded(size)
+            // While folded, the reader stays laid out for the inner screen, behind the cover.
+            let spread = folded ? InnerScreen.spread : size.width > size.height
             ZStack {
+                if !folded && (session == nil ? !unfolding : libraryReady) {
+                    LibraryView(onOpen: { openBook($0) }, active: session == nil)
+                }
+                if let session {
+                    ReaderScreen(session: session, spread: spread, folded: folded, onClose: closeBook)
+                        .id(ObjectIdentifier(session))
+                        .allowsHitTesting(!folded)
+                        .accessibilityHidden(folded)
+                        .transition(.asymmetric(
+                            insertion: .opacity,
+                            removal: .opacity.combined(with: .scale(scale: 0.97))))
+                        .zIndex(1)
+                }
+                if unfolding {
+                    UnfoldVeil(hinge: hinge, cover: openingCover,
+                               isReady: { session?.pages?.isReady == true }, onDone: opened)
+                        .ignoresSafeArea()
+                        .accessibilityHidden(true)
+                        .transition(.identity)
+                        .zIndex(2)
+                }
                 if folded {
                     OuterCoverView()
-                } else {
-                    LibraryView(onOpen: { openBook($0) }, active: session == nil)
-                    if let session {
-                        ReaderScreen(session: session, spread: spread, onClose: closeBook)
-                            .transition(.asymmetric(
-                                insertion: .opacity,
-                                removal: .opacity.combined(with: .scale(scale: 0.97))))
-                            .zIndex(1)
-                    }
+                        .transition(.identity)
+                        .zIndex(3)
                 }
             }
             .onChange(of: store.currentID) { _, id in
@@ -62,37 +83,37 @@ struct NativeRoot: View {
                 openBook(book, animated: false, prepare: true)
             }
             .onChange(of: folded) { _, isFolded in
-                if isFolded { FoldFeel.shared.closedShut() }
-                if !isFolded, let id = store.outerChoice {
-                    // Unfolded right after a swipe: open the book that was showing.
-                    store.outerChoice = nil
-                    if id != store.currentID, store.book(id) != nil, session?.narrator.isActive != true {
-                        store.select(id)
-                        if session?.book.id != id {
-                            session?.close()
-                            session = nil
+                hinge.folded = isFolded
+                if isFolded {
+                    FoldFeel.shared.closedShut()
+                    libraryReady = false
+                    unfolding = store.current != nil
+                    session?.goQuiet()
+                    if let session {
+                        // Saving waits until the cover has landed.
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                            if hinge.folded { session.pause() }
                         }
+                    } else if let book = store.current {
+                        openBook(book, animated: false, prepare: true)
                     }
-                }
-                if isFolded, let session {
-                    session.pause()
-                } else if isFolded, let book = store.current {
-                    // Get the book on the cover ready now, so unfolding shows its pages instantly.
-                    openBook(book, animated: false, prepare: true)
-                } else if !isFolded, let session {
-                    session.markOpened()
-                    // Back open: if the hinge isn't reporting, ease the pages open again.
-                    session.wantsOpeningAnimation = hinge.openness == nil || hinge.full
-                    session.hingeOpenness = hinge.full ? nil : hinge.openness
-                } else if !isFolded, session == nil, let book = store.current {
-                    // Unfolding the Duo opens the book you were looking at on the cover, right away:
-                    // the pages are already there as the screen lights up.
-                    openBook(book, animated: false)
+                } else {
+                    if let id = store.outerChoice {
+                        // Unfolded right after a swipe: open the book that was showing.
+                        store.outerChoice = nil
+                        choose(id)
+                    }
+                    // Normally the pages are already there. If not, they load behind the cover.
+                    if session == nil, let book = store.current { openBook(book, animated: false) }
                 }
             }
             .onAppear {
                 // Started while folded: have the book on the cover ready.
-                if folded, session == nil, let book = store.current { openBook(book, animated: false, prepare: true) }
+                hinge.folded = folded
+                if folded, session == nil, let book = store.current {
+                    unfolding = true
+                    openBook(book, animated: false, prepare: true)
+                }
             }
         }
         // The keyboard (searching for a book or cover) must not look like a smaller screen.
@@ -110,6 +131,8 @@ struct NativeRoot: View {
             hinge.read(raw, fullyOpen: fullyOpen)
             if hinge.full && wasFlat { return }      // still flat: nothing to do
             let now = hinge.openness ?? 1
+            // The phone is starting to open: settle on the book that's showing, to get a head start.
+            if hinge.folded, raw > 0.04, let id = store.outerChoice { choose(id) }
             if !hinge.full { FoldFeel.shared.moving(openness: now) }
             session?.hingeMoved(openness: now, fullyOpen: hinge.full)
         })
@@ -140,7 +163,7 @@ struct NativeRoot: View {
                 session?.pause()
                 store.saveNow()
             } else if phase == .active {
-                session?.resume()
+                if !hinge.folded { session?.resume() }
             }
         }
         .alert("Couldn’t open this book", isPresented: Binding(get: { openError != nil }, set: { if !$0 { openError = nil } })) {
@@ -150,12 +173,36 @@ struct NativeRoot: View {
         }
     }
 
-    static func onOuterScreen() -> Bool {
-        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
-        guard let native = scene?.screen.nativeBounds.size, native.width > 0 else { return false }
-        let short = min(native.width, native.height), long = max(native.width, native.height)
-        // Only the Duo's outer screen is this squat (ordinary iPhones are much taller and thinner).
-        return short < 1600 && long > 1900 && short / long > 0.6
+    /// Makes the book on the outer screen the current one.
+    private func choose(_ id: String) {
+        guard id != store.currentID, store.book(id) != nil, session?.narrator.isActive != true else { return }
+        store.select(id)
+        if !hinge.folded, session?.book.id != id {
+            session?.close()
+            session = nil
+        }
+    }
+
+    /// The cover as it was on the outer screen.
+    private func openingCover() -> UIImage? {
+        guard let book = store.outerChoice.flatMap({ store.book($0) }) ?? store.current else { return nil }
+        return CoverPagerView.onScreen[book.id] ?? store.coverImage(for: book, size: .large)
+    }
+
+    /// The inner screen has finished opening onto the pages.
+    private func opened() {
+        unfolding = false
+        guard let session else { libraryReady = true; return }
+        session.wake(openness: hinge.full ? nil : hinge.openness)
+        if hinge.full {
+            UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.6)
+            FoldFeel.shared.settledOpen()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+            guard !hinge.folded else { return }
+            session.markOpened()
+            libraryReady = true
+        }
     }
 
     private func continueReading() {
@@ -169,11 +216,6 @@ struct NativeRoot: View {
         let record = store.book(book.id) ?? book
         opening += 1
         let turn = opening
-        if !animated && !prepare {
-            // Unfolding: the pages have to be there as the screen lights up, so load right now.
-            show(record, Result { try store.loadContent(record) }, animated: false, prepare: false)
-            return
-        }
         if animated { UIImpactFeedbackGenerator(style: .soft).impactOccurred() }
         store.loadContent(record) { result in
             guard turn == opening else { return }
@@ -184,10 +226,14 @@ struct NativeRoot: View {
     private func show(_ book: BookRecord, _ result: Result<BookContent, Error>, animated: Bool, prepare: Bool) {
         switch result {
         case .failure(let error):
-            if !prepare { openError = error.localizedDescription }
+            if !prepare {
+                unfolding = false
+                openError = error.localizedDescription
+            }
         case .success(let content):
-            let s = ReaderSession(book: store.book(book.id) ?? book, store: store, content: content, markOpened: !prepare)
+            let s = ReaderSession(book: store.book(book.id) ?? book, store: store, content: content, markOpened: !prepare && !unfolding)
             s.showControls = false
+            if unfolding { s.goQuiet() }
             if let now = hinge.openness, !hinge.full {
                 // Opening the Duo right now: the hinge itself turns the pages flat.
                 s.hingeOpenness = now
@@ -201,6 +247,7 @@ struct NativeRoot: View {
 
     private func closeBook() {
         session?.close()
+        libraryReady = true
         withAnimation(.spring(response: 0.45, dampingFraction: 0.9)) { session = nil }
     }
 }
@@ -216,8 +263,8 @@ struct LandingShade: View, Animatable {
 
     var body: some View {
         LinearGradient(stops: [
-            .init(color: .black.opacity(0.92), location: 0),
-            .init(color: .black.opacity(0.92), location: max(0, progress * 1.6 - 0.6)),
+            .init(color: .black.opacity(0.45), location: 0),
+            .init(color: .black.opacity(0.45), location: max(0, progress * 1.6 - 0.6)),
             .init(color: .black.opacity(0), location: max(0.001, min(1, progress * 1.6)))
         ], startPoint: .trailing, endPoint: .leading)
         .opacity(Double(1 - progress))

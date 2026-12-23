@@ -23,6 +23,9 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
     private var layouts: [Int: ChapterLayout] = [:]
     private var pageCache: [PageKey: PageViewController] = [:]
     private var builtSize: CGSize = .zero
+    private var safeTop: CGFloat = 0
+    /// The pages are laid out and showing.
+    var isReady: Bool { !visible.isEmpty }
     private var builtStyleKey = ""
     /// The exact place you turned to. Changing the text size keeps coming back to it, so your
     /// place doesn't creep backward a little with every change.
@@ -60,8 +63,7 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
         tap.cancelsTouchesInView = false
         view.addGestureRecognizer(tap)
 
-        stage.frame = view.bounds
-        stage.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        stage.frame = view.bounds       // sized in viewDidLayoutSubviews
         var perspective = CATransform3DIdentity
         perspective.m34 = -1 / 2200
         stage.layer.sublayerTransform = perspective
@@ -77,8 +79,17 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        let size = view.bounds.size
+        var size = view.bounds.size
         guard size.width > 50, size.height > 50 else { return }
+        if InnerScreen.isFolded(size) {
+            // Behind the cover: stay laid out for the inner screen, so unfolding has nothing to build.
+            size = InnerScreen.size
+            safeTop = InnerScreen.safeTop
+        } else {
+            safeTop = view.safeAreaInsets.top
+            if session?.showControls != true { InnerScreen.remember(size, safeTop: safeTop) }
+        }
+        stage.frame = CGRect(origin: .zero, size: size)
         if size != builtSize {
             builtSize = size
             rebuild()
@@ -92,7 +103,7 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
         cancelFlip()
         let keep = anchor ?? currentPosition() ?? (session.book.position.chapter, session.book.position.offset)
         geometry = PageGeometry.make(container: builtSize, spread: spread, margin: session.style.margin,
-                                     safeTop: view.safeAreaInsets.top)
+                                     safeTop: safeTop)
         builtStyleKey = session.style.layoutKey
         dropLayouts()
         view.backgroundColor = session.style.theme.paper
@@ -100,12 +111,20 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
         visible.forEach { $0.view.removeFromSuperview() }
         visible = []
 
+        if session.quiet && !session.isPDF {
+            // Behind the cover: lay the chapter out in the background, so nothing on screen stalls.
+            anchor = keep
+            buildQuietly(keep)
+            return
+        }
         show(chapter: keep.0, page: nil, offset: keep.1)
         anchor = keep
         if let geometry { session.countAllPages(geometry: geometry, spread: spread) }
 
         // Opening: the pages start bowed into the spine and settle flat.
-        if session.hingeOpenness == nil && session.wantsOpeningAnimation {
+        if session.quiet {
+            applyOpenness(1)
+        } else if session.hingeOpenness == nil && session.wantsOpeningAnimation {
             session.wantsOpeningAnimation = false
             applyOpenness(0.45)
             animateOpenness(to: 1, duration: 0.75) {
@@ -116,6 +135,38 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
             session.wantsOpeningAnimation = false
             applyOpenness(session.paperback ? 1 : CGFloat(hinge))
         }
+    }
+
+    private func buildQuietly(_ place: (Int, Int)) {
+        guard let session, let geometry else { return }
+        let c = min(max(0, place.0), max(0, session.chapterCount - 1))
+        guard c < session.chapters.count else { return }
+        let generation = layoutGeneration
+        let setter = Typesetter(style: session.style, accent: session.accent, textHeight: geometry.textSize.height,
+                                textWidth: geometry.textSize.width, spread: spread)
+        let content = session.chapters[c], highlights = session.highlights(in: c)
+        let size = geometry.textSize, pad = spread
+        layoutQueue.async { [weak self] in
+            let made = ChapterLayout(chapter: setter.build(content, highlights: highlights), size: size, padToEven: pad)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.layoutGeneration == generation, self.visible.isEmpty else { return }
+                if self.layouts[c] == nil { self.layouts[c] = made }
+                self.applyOpenness(1)
+                self.show(chapter: place.0, page: nil, offset: place.1)
+                self.anchor = place
+                if let geometry = self.geometry { self.session?.countAllPages(geometry: geometry, spread: self.spread) }
+            }
+        }
+    }
+
+    /// Folding shut: the pages go flat and still, ready for the next time it opens.
+    func park() {
+        cancelFlip()
+        clearSelection()
+        opennessAnim = nil
+        hingeTarget = nil
+        stopOpennessLink()
+        applyOpenness(1)
     }
 
     /// Settings changed. Pages only need laying out again if the text size or shape changed.

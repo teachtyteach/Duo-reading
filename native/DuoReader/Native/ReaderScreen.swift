@@ -4,6 +4,8 @@ import SwiftUI
 struct ReaderScreen: View {
     @ObservedObject var session: ReaderSession
     let spread: Bool
+    /// The Duo is folded: this is waiting, laid out, behind the cover.
+    var folded = false
     var onClose: () -> Void
 
     @State private var sheet: ReaderSheet?
@@ -34,7 +36,13 @@ struct ReaderScreen: View {
         }
         .environment(\.colorScheme, theme.isDark ? .dark : .light)
         .preferredColorScheme(theme.isDark ? .dark : .light)
-        .statusBarHidden(!session.showControls)
+        .statusBarHidden(folded || !session.showControls)
+        .onChange(of: folded) { _, isFolded in
+            if isFolded {
+                sheet = nil
+                session.showControls = false
+            }
+        }
         .persistentSystemOverlays(.hidden)
         .sheet(item: $sheet) { which in
             switch which {

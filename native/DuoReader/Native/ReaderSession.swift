@@ -33,6 +33,8 @@ final class ReaderSession: ObservableObject {
     var hingeOpenness: Double?
     var wantsOpeningAnimation = true
     private var wasFullyOpen = true
+    /// Folded, or just opening: the pages lie flat and still behind the cover, whatever the hinge does.
+    private(set) var quiet = false
     var highlightColor: HighlightColor = .gold
     private var textCache: [Int: String] = [:]
     let pdfOutline: [(title: String, page: Int)]
@@ -163,7 +165,9 @@ final class ReaderSession: ObservableObject {
         b.position = ReadingPosition(chapter: chapter, offset: startOffset)
         b.progress = atEnd ? 1 : progress(for: b.position)
         if b.progress > 0.985 { b.finished = true }
-        b.lastOpened = lastTurn
+        // Getting a book ready behind the cover doesn't count as opening it.
+        let reading = isReading || narrator.isActive
+        if reading { b.lastOpened = lastTurn }
         let number = pageNumber(chapter: chapter, page: page)
         b.pageNumber = number
         book = b
@@ -173,7 +177,7 @@ final class ReaderSession: ObservableObject {
             m.position.chapter == chapter && m.position.offset >= startOffset && m.position.offset < max(endOffset, startOffset + 1)
         }
         if isBookmarked != marked { isBookmarked = marked }
-        storeSoon()
+        if reading { storeSoon() }
     }
 
     func progress(for p: ReadingPosition) -> Double {
@@ -293,9 +297,32 @@ final class ReaderSession: ObservableObject {
         lastTurn = Date()
     }
 
+    func goQuiet() {
+        quiet = true
+        wantsOpeningAnimation = false
+        paperbackPending?.cancel()
+        paperbackPending = nil
+        paperback = false
+        standing = false
+        pages?.park()
+    }
+
+    /// The Duo has finished opening. If it's being held partway, the pages ease into that bend.
+    func wake(openness: Double?) {
+        quiet = false
+        hingeOpenness = openness
+        wasFullyOpen = openness == nil
+        guard let openness else { return }
+        pages?.animateOpenness(to: CGFloat(openness), duration: 0.5)
+        updatePaperback(openness: openness, fullyOpen: false)
+        let stand = openness > 0.3 && openness < 0.85
+        withAnimation(.spring(response: 0.45, dampingFraction: 0.85)) { standing = stand }
+    }
+
     /// The Duo's hinge moved. Pages bow and darken as it folds and flatten as it opens.
     func hingeMoved(openness: Double, fullyOpen: Bool) {
         hingeOpenness = fullyOpen ? nil : openness
+        guard !quiet else { return }
         updatePaperback(openness: openness, fullyOpen: fullyOpen)
         let stand = !fullyOpen && openness > 0.3 && openness < 0.85
         if stand != standing { withAnimation(.spring(response: 0.45, dampingFraction: 0.85)) { standing = stand } }
@@ -373,11 +400,14 @@ final class ReaderSession: ObservableObject {
     }
 
     func close() {
+        // A book that was only made ready behind the cover has nothing to save.
+        let used = isReading || narrator.isActive
         narrator.stop()
         countTime()
         isReading = false
         paperbackPending?.cancel()
         countGeneration += 1
+        guard used || pendingStore != nil else { return }
         storeNow()
         store.saveNow()
     }

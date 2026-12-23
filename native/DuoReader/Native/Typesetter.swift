@@ -1,4 +1,5 @@
 import UIKit
+import CoreText
 
 extension NSAttributedString.Key {
     static let duoHighlight = NSAttributedString.Key("duoHighlight")
@@ -24,10 +25,10 @@ struct PageGeometry: Equatable {
     static func make(container: CGSize, spread: Bool, margin: Double, safeTop: CGFloat) -> PageGeometry {
         let page = CGSize(width: spread ? (container.width / 2).rounded(.down) : container.width, height: container.height)
         let m = CGFloat(margin)
-        let outer = (page.width * 0.088 * m).rounded()
-        let inner = (page.width * 0.072 * m).rounded()
-        let top = max(58, safeTop + 30)
-        let bottom: CGFloat = 54
+        let outer = (page.width * 0.108 * m).rounded()
+        let inner = (page.width * 0.09 * m).rounded()
+        let top = max(66, safeTop + 34)
+        let bottom: CGFloat = 60
         return PageGeometry(page: page, top: top, bottom: bottom, outer: outer, inner: inner)
     }
 }
@@ -37,6 +38,10 @@ struct Typesetter {
     let style: ReaderStyle
     let accent: UIColor
     let textHeight: CGFloat
+    /// The text's width, for evening out the word gaps (0 leaves them alone).
+    var textWidth: CGFloat = 0
+    /// Two pages side by side: a chapter's title gets the whole left page.
+    var spread = false
 
     private var theme: ReaderTheme { style.theme }
     private var size: CGFloat { CGFloat(style.size) }
@@ -47,26 +52,32 @@ struct Typesetter {
         var dropCap: DropCapSpec?
         let body = style.font.font(size: size)
 
-        // Chapter opener: space at the top, a big numeral, the title in italics, a short brass rule.
+        // Chapter opener: a big numeral, the title, a small ornament, all centered. In a spread it has
+        // the left page to itself. (Same characters as always, so saved places and highlights still match.)
         // Front matter (copyright, contents…) is set plainly instead.
         let plain = chapter.isFrontMatter
         let showTitle = !chapter.title.isEmpty && !Roman.isNumeralLike(chapter.title)
         let hasOpener = (!chapter.numeral.isEmpty || showTitle) && !plain
+        let titlePage = hasOpener && spread
+        var bodyStart: Int?
         if hasOpener {
-            let gap = (textHeight * (chapter.blocks.isEmpty ? 0.34 : 0.11)).rounded()
+            let gap = (textHeight * (chapter.blocks.isEmpty || titlePage ? 0.25 : 0.1)).rounded()
             out.append(spacer(height: gap))
             if !chapter.numeral.isEmpty {
-                let numeralFont = DR.uiDisplay(size * 4.4)
+                let numeralFont = DR.uiDisplay(min(size * (titlePage ? 5 : 4), textHeight * 0.2))
                 let p = paragraph(lineHeight: (numeralFont.lineHeight * 0.98).rounded(), indent: 0)
-                p.alignment = .natural
+                p.alignment = .center
                 out.append(NSAttributedString(string: chapter.numeral + "\n", attributes: [
                     .font: numeralFont, .foregroundColor: accent, .paragraphStyle: p, .kern: size * 0.02
                 ]))
             }
             if showTitle {
-                let titleFont = DR.uiDisplay(size * 1.62, italic: true)
+                // Longer titles are set smaller, so they stay to a few lines.
+                let count = chapter.title.count
+                let scale: CGFloat = (count <= 26 ? 2.2 : (count <= 60 ? 1.8 : 1.4)) * (titlePage ? 1 : 0.85)
+                let titleFont = DR.uiDisplay(size * scale)
                 let p = paragraph(lineHeight: (titleFont.pointSize * 1.12).rounded(), indent: 0)
-                p.alignment = .natural
+                p.alignment = .center
                 p.hyphenationFactor = 0
                 p.usesDefaultHyphenation = false
                 p.paragraphSpacingBefore = chapter.numeral.isEmpty ? 0 : size * 0.15
@@ -75,13 +86,14 @@ struct Typesetter {
                 ]))
             }
             let ruleStyle = paragraph(lineHeight: lineHeight, indent: 0)
-            ruleStyle.alignment = .natural
-            ruleStyle.paragraphSpacingBefore = (size * 0.55).rounded()
+            ruleStyle.alignment = .center
+            ruleStyle.paragraphSpacingBefore = (size * 0.7).rounded()
             ruleStyle.paragraphSpacing = (lineHeight * 0.75).rounded()
-            let rule = NSMutableAttributedString(attributedString: NSAttributedString(attachment: ruleAttachment()))
+            let rule = NSMutableAttributedString(attributedString: NSAttributedString(attachment: ornament()))
             rule.append(NSAttributedString(string: chapter.blocks.isEmpty ? "" : "\n"))
             rule.addAttributes([.paragraphStyle: ruleStyle, .font: body], range: NSRange(location: 0, length: rule.length))
             out.append(rule)
+            if titlePage && !chapter.blocks.isEmpty { bodyStart = out.length }
         }
 
         if plain && showTitle {
@@ -118,8 +130,10 @@ struct Typesetter {
                 let indentFirst = !(previous == nil || previous == .heading || previous == .rule || previous == .quote)
                 let p = paragraph(lineHeight: lineHeight, indent: indentFirst ? size * 1.35 : 0)
                 let text = runs(block.runs, size: size, color: theme.ink, paragraph: p)
+                let opening = isFirstParagraph && hasOpener && block.plainText.count >= 40
+                if !opening { evenOut(text, italics: block.runs) }
                 // A drop cap only for a real opening paragraph, not a line of front matter.
-                if isFirstParagraph && hasOpener && block.plainText.count >= 40 {
+                if opening {
                     dropCap = applyDropCap(text, offset: out.length)
                 }
                 text.append(NSAttributedString(string: end, attributes: [.font: body, .paragraphStyle: p]))
@@ -163,7 +177,7 @@ struct Typesetter {
         }
 
         applyHighlights(highlights, to: out)
-        return TypesetChapter(text: out, dropCap: dropCap, lineHeight: lineHeight)
+        return TypesetChapter(text: out, dropCap: dropCap, lineHeight: lineHeight, bodyStart: bodyStart)
     }
 
     func applyHighlights(_ highlights: [Highlight], to text: NSMutableAttributedString) {
@@ -193,6 +207,39 @@ struct Typesetter {
         p.hyphenationFactor = style.justify ? 1.0 : 0.5
         p.lineBreakStrategy = []
         return p
+    }
+
+    /// Justified lines in a narrow column can open big gaps between words. Setting a paragraph's
+    /// letters a hair tighter or looser (about 1%, too little to see) moves its line breaks, so
+    /// this tries a few and keeps whichever leaves the smallest gaps.
+    private func evenOut(_ text: NSMutableAttributedString, italics: [Run]) {
+        guard style.justify, textWidth > 100, text.length > 60 else { return }
+        var hasher = Hasher()
+        hasher.combine(text.string)
+        for r in italics { hasher.combine(r.text.count); hasher.combine(r.italic); hasher.combine(r.bold) }
+        hasher.combine(style.layoutKey)
+        hasher.combine(textWidth)
+        hasher.combine((text.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)?.firstLineHeadIndent ?? 0)
+        let key = NSNumber(value: hasher.finalize())
+        let kern: CGFloat
+        if let known = Self.fits.object(forKey: key) {
+            kern = CGFloat(known.doubleValue)
+        } else {
+            kern = GapMeter(text: text, width: textWidth, space: spaceWidth).bestKern(size: size)
+            Self.fits.setObject(NSNumber(value: Double(kern)), forKey: key)
+        }
+        if kern != 0 { text.addAttribute(.kern, value: kern, range: NSRange(location: 0, length: text.length)) }
+    }
+
+    /// Worked out once per paragraph and size. (NSCache is safe to use from any thread.)
+    private static let fits: NSCache<NSNumber, NSNumber> = {
+        let c = NSCache<NSNumber, NSNumber>()
+        c.countLimit = 30_000
+        return c
+    }()
+
+    private var spaceWidth: CGFloat {
+        (" " as NSString).size(withAttributes: [.font: style.font.font(size: size)]).width
     }
 
     private func runs(_ runs: [Run], size: CGFloat, color: UIColor, paragraph: NSParagraphStyle) -> NSMutableAttributedString {
@@ -254,18 +301,106 @@ struct Typesetter {
         ])
     }
 
-    private func ruleAttachment() -> NSTextAttachment {
-        let w = (size * 2.4).rounded(), h: CGFloat = 1.5
+    /// Two tapering lines with a small diamond between them.
+    private func ornament() -> NSTextAttachment {
+        let w = (size * 7).rounded(), h = (size * 0.8).rounded()
         let format = UIGraphicsImageRendererFormat()
         format.opaque = false
-        let image = UIGraphicsImageRenderer(size: CGSize(width: w, height: h), format: format).image { ctx in
-            theme.brass.setFill()
-            ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        let color = accent
+        let image = UIGraphicsImageRenderer(size: CGSize(width: w, height: h), format: format).image { _ in
+            color.setFill()
+            let k = w / 120, y = h / 2
+            func leaf(_ from: CGFloat, _ to: CGFloat, _ middle: CGFloat) {
+                let p = UIBezierPath()
+                p.move(to: CGPoint(x: from * k, y: y))
+                p.addQuadCurve(to: CGPoint(x: to * k, y: y), controlPoint: CGPoint(x: middle * k, y: y - 1.5 * k))
+                p.addQuadCurve(to: CGPoint(x: from * k, y: y), controlPoint: CGPoint(x: middle * k, y: y + 1.5 * k))
+                p.fill()
+            }
+            leaf(0, 48, 28)
+            leaf(120, 72, 92)
+            let d = UIBezierPath()
+            d.move(to: CGPoint(x: 60 * k, y: y - 5.5 * k))
+            d.addLine(to: CGPoint(x: 64.5 * k, y: y))
+            d.addLine(to: CGPoint(x: 60 * k, y: y + 5.5 * k))
+            d.addLine(to: CGPoint(x: 55.5 * k, y: y))
+            d.close()
+            d.fill()
+            for x in [51.5, 68.5] as [CGFloat] {
+                UIBezierPath(ovalIn: CGRect(x: (x - 1.1) * k, y: y - 1.1 * k, width: 2.2 * k, height: 2.2 * k)).fill()
+            }
         }
         let a = NSTextAttachment()
         a.image = image
-        a.bounds = CGRect(x: 0, y: size * 0.3, width: w, height: h)
+        a.bounds = CGRect(x: 0, y: 0, width: w, height: h)
         return a
+    }
+}
+
+/// Lays one paragraph out by itself, the same way the page does, to see how wide its word gaps get.
+final class GapMeter {
+    private let storage: NSTextStorage
+    private let manager = NSLayoutManager()
+    private let container: NSTextContainer
+    private let hyphens: HyphenRules
+    private let characters: NSString
+    private let width: CGFloat
+    private let space: CGFloat
+
+    init(text: NSAttributedString, width: CGFloat, space: CGFloat) {
+        // The line end tells the hyphen rules where the paragraph stops, as on the page.
+        let copy = NSMutableAttributedString(attributedString: text)
+        copy.append(NSAttributedString(string: "\n", attributes: text.attributes(at: text.length - 1, effectiveRange: nil)))
+        storage = NSTextStorage(attributedString: copy)
+        characters = NSString(string: copy.string)
+        hyphens = HyphenRules(text: characters)
+        container = NSTextContainer(size: CGSize(width: width, height: 1_000_000))
+        container.lineFragmentPadding = 0
+        self.width = width
+        self.space = max(1, space)
+        manager.delegate = hyphens
+        manager.allowsNonContiguousLayout = false
+        storage.addLayoutManager(manager)
+        manager.addTextContainer(container)
+    }
+
+    func bestKern(size: CGFloat) -> CGFloat {
+        var best: CGFloat = 0
+        var bestScore = score(kern: 0)
+        guard bestScore > 0.3 else { return 0 }      // already even
+        for step in [-0.006, 0.006, -0.01, 0.01, -0.014, 0.014] as [CGFloat] {
+            let s = score(kern: step * size) + abs(step) * 6
+            if s < bestScore - 0.02 { best = step * size; bestScore = s }
+            if bestScore < 0.4 { break }             // good enough; don't spend longer on it
+        }
+        return best
+    }
+
+    /// 0 when every gap is close to normal; grows quickly as gaps get wide.
+    private func score(kern: CGFloat) -> CGFloat {
+        let all = NSRange(location: 0, length: storage.length)
+        if kern != 0 { storage.addAttribute(.kern, value: kern, range: all) }
+        manager.ensureLayout(for: container)
+        var total: CGFloat = 0
+        let glyphs = manager.glyphRange(for: container)
+        manager.enumerateLineFragments(forGlyphRange: glyphs) { _, _, _, range, _ in
+            let line = self.manager.characterRange(forGlyphRange: range, actualGlyphRange: nil)
+            var end = NSMaxRange(line)
+            if end == self.characters.length { return }                 // the last line isn't stretched
+            while end > line.location, self.characters.character(at: end - 1) == 32 { end -= 1 }
+            guard end > line.location else { return }
+            var spaces = 0
+            for i in line.location..<end where self.characters.character(at: i) == 32 { spaces += 1 }
+            // How wide the line is before stretching.
+            let piece = self.storage.attributedSubstring(from: NSRange(location: line.location, length: end - line.location))
+            let natural = CTLineGetTypographicBounds(CTLineCreateWithAttributedString(piece), nil, nil, nil)
+            let indent = line.location == 0
+                ? ((self.storage.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)?.firstLineHeadIndent ?? 0) : 0
+            let extra = (self.width - indent - CGFloat(natural)) / CGFloat(max(1, spaces)) / self.space
+            let over = max(0, min(6, extra) - 0.45)
+            total += over * over
+        }
+        return total
     }
 }
 
@@ -274,6 +409,8 @@ struct TypesetChapter {
     let text: NSAttributedString
     let dropCap: DropCapSpec?
     let lineHeight: CGFloat
+    /// Where the text begins after a title page; nil when the title has no page of its own.
+    var bodyStart: Int?
 }
 
 struct DropCapSpec {
@@ -332,6 +469,8 @@ final class ChapterLayout {
     private(set) var containers: [NSTextContainer] = []
     private(set) var pageStarts: [Int] = []
     private(set) var dropCap: PlacedDropCap?
+    /// The page the text begins on: 1 after a title page, otherwise 0.
+    private(set) var openingPage = 0
     /// Pages including a blank one at the end, so chapters start on a left page in a spread.
     private(set) var pageCount = 1
 
@@ -354,7 +493,13 @@ final class ChapterLayout {
                 c.lineFragmentPadding = 0
                 manager.addTextContainer(c)
                 containers.append(c)
-                if i == 0, let spec = chapter.dropCap { placeDropCap(spec, in: c, lineHeight: lineHeight) }
+                if i == 0, padToEven, let start = chapter.bodyStart { endTitlePage(c, before: start, lineHeight: lineHeight) }
+                // The big first letter goes on whichever page the text begins (at large sizes the
+                // title can push it over by itself).
+                if dropCap == nil, i < 4, let spec = chapter.dropCap {
+                    placeDropCap(spec, in: c, lineHeight: lineHeight)
+                    if dropCap != nil { openingPage = i }
+                }
             }
             let c = containers[i]
             let glyphs = manager.glyphRange(for: c)
@@ -365,7 +510,7 @@ final class ChapterLayout {
             let isLastPage = NSMaxRange(glyphs) >= manager.numberOfGlyphs
             let done = trimmed[i, default: 0]
 
-            if !isLastPage && done < 2 && lineCount(glyphs) > 4 {
+            if !isLastPage && done < 2 && i >= openingPage && lineCount(glyphs) > 4 {
                 // Facing pages end on the same line: match the left page's trim.
                 if padToEven && i % 2 == 1, trimmed[i - 1, default: 0] > done {
                     shorten(c, by: lineHeight); trimmed[i] = done + 1; continue
@@ -387,6 +532,18 @@ final class ChapterLayout {
         if pageStarts.count > containers.count { pageStarts = Array(pageStarts.prefix(containers.count)) }
         let n = max(1, containers.count)
         pageCount = padToEven && n % 2 == 1 ? n + 1 : n
+    }
+
+    /// Ends the first page just above the text, so the text starts on the facing page.
+    private func endTitlePage(_ c: NSTextContainer, before start: Int, lineHeight: CGFloat) {
+        guard start < storage.length else { return }
+        let glyph = manager.glyphIndexForCharacter(at: start)
+        guard manager.textContainer(forGlyphAt: glyph, effectiveRange: nil) === c else { return }
+        let line = manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+        guard line.minY > 20 else { return }
+        // Half a line: the title and ornament keep all their room, but no text fits.
+        c.size = CGSize(width: c.size.width, height: min(c.size.height, line.minY + lineHeight * 0.5))
+        openingPage = 1
     }
 
     private func shorten(_ c: NSTextContainer, by amount: CGFloat) {

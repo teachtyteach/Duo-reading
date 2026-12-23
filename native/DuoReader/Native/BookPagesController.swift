@@ -149,7 +149,8 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
               layouts[chapter] == nil, !preparing.contains(chapter) else { return }
         preparing.insert(chapter)
         let generation = layoutGeneration
-        let setter = Typesetter(style: session.style, accent: session.accent, textHeight: geometry.textSize.height)
+        let setter = Typesetter(style: session.style, accent: session.accent, textHeight: geometry.textSize.height,
+                                textWidth: geometry.textSize.width, spread: spread)
         let content = session.chapters[chapter]
         let highlights = session.highlights(in: chapter)
         let size = geometry.textSize, pad = spread
@@ -244,7 +245,8 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
     func layout(_ chapter: Int) -> ChapterLayout? {
         guard let session, let geometry, chapter >= 0, chapter < session.chapterCount, !session.isPDF else { return nil }
         if let l = layouts[chapter] { return l }
-        let setter = Typesetter(style: session.style, accent: session.accent, textHeight: geometry.textSize.height)
+        let setter = Typesetter(style: session.style, accent: session.accent, textHeight: geometry.textSize.height,
+                                textWidth: geometry.textSize.width, spread: spread)
         let typeset = setter.build(session.chapters[chapter], highlights: session.highlights(in: chapter))
         let l = ChapterLayout(chapter: typeset, size: geometry.textSize, padToEven: spread)
         layouts[chapter] = l
@@ -282,7 +284,7 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
             vc.container = l.containers[key.page]
             vc.layoutOwner = l
             vc.textDelegate = self
-            if key.page == 0 { vc.dropCap = l.dropCap }
+            if key.page == l.openingPage { vc.dropCap = l.dropCap }
             vc.ink = ink(key, l)
             // Faint ink from the other side of the leaf, as in a real book.
             if let back = backKey(key) { vc.through = inkCache[back] }
@@ -297,17 +299,18 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
         guard let session else { return }
         let key = vc.key
         vc.theme = session.style.theme
-        vc.folio = session.isPDF ? nil : session.pageNumber(chapter: key.chapter, page: key.page).map(String.init)
+        // No number on a title page or a blank one, as in print.
+        let unnumbered = session.isPDF || (layout(key.chapter).map({ key.page < $0.openingPage || key.page >= $0.realPageCount }) ?? false)
+        vc.folio = unnumbered ? nil : session.pageNumber(chapter: key.chapter, page: key.page).map(String.init)
         if session.isPDF {
             vc.runningHead = nil
-        } else if key.page == 0 || (layout(key.chapter).map { key.page >= $0.realPageCount } ?? true) {
+        } else if layout(key.chapter).map({ key.page <= $0.openingPage || key.page >= $0.realPageCount }) ?? true {
             vc.runningHead = nil
         } else if vc.leftPage {
             vc.runningHead = session.book.title
         } else {
             vc.runningHead = session.chapters[key.chapter].title
         }
-        vc.runningHeadItalic = vc.leftPage
         // Ribbon on pages that hold a bookmark.
         if session.isPDF {
             vc.bookmarked = session.book.bookmarks.contains { $0.position.offset == key.page }
@@ -341,7 +344,7 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
         format.opaque = false
         format.scale = UIScreen.main.scale
         format.preferredRange = .standard
-        let cap = key.page == 0 ? l.dropCap : nil
+        let cap = key.page == l.openingPage ? l.dropCap : nil
         let image = UIGraphicsImageRenderer(size: size, format: format).image { _ in
             let origin = CGPoint(x: pad, y: pad)
             l.manager.drawBackground(forGlyphRange: glyphs, at: origin)
@@ -997,7 +1000,6 @@ final class PageViewController: UIViewController {
     weak var textDelegate: UITextViewDelegate?
     var pdfPage: PDFPage?
     var runningHead: String?
-    var runningHeadItalic = false
     var folio: String?
     var bookmarked = false
     var dropCap: PlacedDropCap?
@@ -1126,10 +1128,10 @@ final class PageViewController: UIViewController {
         defer { CATransaction.commit() }
         let b = view.bounds
         let text = geometry.textFrame(leftPage: leftPage || !spread)
-        headLabel.frame = CGRect(x: text.minX, y: max(20, geometry.top - 38), width: text.width, height: 18)
-        folioLabel.frame = CGRect(x: text.minX, y: b.height - geometry.bottom + 18, width: text.width, height: 18)
+        headLabel.frame = CGRect(x: text.minX, y: max(20, geometry.top - 40), width: text.width, height: 20)
+        folioLabel.frame = CGRect(x: text.minX, y: b.height - geometry.bottom + 20, width: text.width, height: 18)
         if spread {
-            let w: CGFloat = 46
+            let w: CGFloat = 96
             gutter.frame = leftPage ? CGRect(x: b.width - w, y: 0, width: w, height: b.height) : CGRect(x: 0, y: 0, width: w, height: b.height)
         } else {
             gutter.frame = .zero
@@ -1274,29 +1276,26 @@ final class PageViewController: UIViewController {
         view.backgroundColor = theme.paper
         grain.alpha = theme.isDark ? 0.05 : 0.07
         throughView.alpha = theme.isDark ? 0.03 : 0.022
-        let shade = theme.isDark ? UIColor.black.withAlphaComponent(0.45) : UIColor(rgb: "#1c2420").withAlphaComponent(0.11)
-        let soft = shade.withAlphaComponent(0)
-        gutter.colors = leftPage ? [soft.cgColor, shade.withAlphaComponent(shade.cgColor.alpha * 0.35).cgColor, shade.cgColor]
-                                 : [shade.cgColor, shade.withAlphaComponent(shade.cgColor.alpha * 0.35).cgColor, soft.cgColor]
-        gutter.locations = [0, 0.6, 1]
+        // The paper rolling down into the spine: a long soft shade that deepens at the very edge.
+        let tone = theme.isDark ? UIColor.black : UIColor(rgb: "#4a341c")
+        let depth: CGFloat = theme.isDark ? 2.2 : 1
+        let shades = [0, 0.03, 0.085, 0.2].map { tone.withAlphaComponent($0 * depth).cgColor }
+        gutter.colors = leftPage ? shades : Array(shades.reversed())
+        gutter.locations = leftPage ? [0, 0.56, 0.85, 1] : [0, 0.15, 0.44, 1]
         gutter.startPoint = CGPoint(x: 0, y: 0.5)
         gutter.endPoint = CGPoint(x: 1, y: 0.5)
 
         if let head = runningHead, !head.isEmpty {
-            if runningHeadItalic {
-                headLabel.attributedText = NSAttributedString(string: head, attributes: [
-                    .font: DR.uiDisplay(14, italic: true), .foregroundColor: theme.muted
-                ])
-            } else {
-                headLabel.attributedText = NSAttributedString(string: head.uppercased(), attributes: [
-                    .font: DR.uiSans(9.5, weight: .medium), .foregroundColor: theme.muted, .kern: 1.6
-                ])
-            }
+            headLabel.attributedText = NSAttributedString(string: head, attributes: [
+                .font: DR.uiDisplay(15, italic: true), .foregroundColor: theme.muted
+            ])
         } else {
             headLabel.attributedText = nil
         }
         folioLabel.attributedText = folio.map {
-            NSAttributedString(string: $0, attributes: [.font: DR.uiDisplay(14), .foregroundColor: theme.muted])
+            NSAttributedString(string: $0, attributes: [
+                .font: Typesetter.features(ReaderFont.named("literata").font(size: 12.5), [(21, 0)]), .foregroundColor: theme.muted
+            ])
         }
         ribbon.color = theme.isDark ? UIColor(rgb: "#b8433c") : UIColor(rgb: "#9e2f2a")
         ribbon.isHidden = !bookmarked

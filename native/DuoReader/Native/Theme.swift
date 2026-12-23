@@ -125,8 +125,8 @@ struct ReaderTheme: Identifiable, Equatable {
     let isDark: Bool
 
     static let all: [ReaderTheme] = [
-        ReaderTheme(id: "paper", name: "Paper", paper: UIColor(rgb: "#f2f3ee"), ink: UIColor(rgb: "#1c2420"), muted: UIColor(rgb: "#6d756f"), isDark: false),
-        ReaderTheme(id: "cream", name: "Cream", paper: UIColor(rgb: "#f4ecdb"), ink: UIColor(rgb: "#33271b"), muted: UIColor(rgb: "#85735e"), isDark: false),
+        ReaderTheme(id: "paper", name: "Paper", paper: UIColor(rgb: "#f8f3e8"), ink: UIColor(rgb: "#26201a"), muted: UIColor(rgb: "#786d5e"), isDark: false),
+        ReaderTheme(id: "cream", name: "Cream", paper: UIColor(rgb: "#f1e4cb"), ink: UIColor(rgb: "#33271b"), muted: UIColor(rgb: "#85735e"), isDark: false),
         ReaderTheme(id: "stone", name: "Stone", paper: UIColor(rgb: "#d9dad4"), ink: UIColor(rgb: "#1f2421"), muted: UIColor(rgb: "#5f6661"), isDark: false),
         ReaderTheme(id: "dusk", name: "Dusk", paper: UIColor(rgb: "#25292a"), ink: UIColor(rgb: "#d9d6cc"), muted: UIColor(rgb: "#8e918a"), isDark: true),
         ReaderTheme(id: "night", name: "Night", paper: UIColor(rgb: "#0b0d0c"), ink: UIColor(rgb: "#b9bbb3"), muted: UIColor(rgb: "#6c706a"), isDark: true)

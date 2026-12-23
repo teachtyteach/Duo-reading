@@ -387,9 +387,9 @@ final class ReaderSession: ObservableObject {
     func countAllPages(geometry: PageGeometry, spread: Bool) {
         countGeneration += 1
         let generation = countGeneration
-        // Bump "p2" when the layout rules change, so old counts are thrown away.
+        // Bump "p3" when the layout rules change, so old counts are thrown away.
         let system = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
-        let key = "p2|\(system)|\(style.layoutKey)|\(Int(geometry.textSize.width))x\(Int(geometry.textSize.height))|\(spread)"
+        let key = "p3|\(system)|\(style.layoutKey)|\(Int(geometry.textSize.width))x\(Int(geometry.textSize.height))|\(spread)"
         if isPDF, case .pdf(let doc) = content {
             chapterPageCounts = [spread && doc.pageCount % 2 == 1 ? doc.pageCount + 1 : doc.pageCount]
             return

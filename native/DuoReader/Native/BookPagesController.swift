@@ -33,6 +33,12 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
     private var preparing: Set<Int> = []
     private var layoutGeneration = 0
     private var warmWork: DispatchWorkItem?
+    private var landedWork: DispatchWorkItem?
+    /// Each page's text as a finished picture. Pages turn as pictures (cheap to move); the real,
+    /// selectable text takes over once you've settled on a page.
+    private var inkCache: [PageKey: UIImage] = [:]
+    private var goingForward = true
+    private var lastTurn: CFTimeInterval = 0
     private let softTap = UIImpactFeedbackGenerator(style: .soft)
     private let pageTick = UISelectionFeedbackGenerator()
 
@@ -133,6 +139,7 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
         preparing = []
         layouts = [:]
         pageCache = [:]
+        inkCache = [:]
         spoken = nil
     }
 
@@ -176,8 +183,8 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
         return PageKey(chapter: key.chapter - 1, page: l.pageCount - 1)
     }
 
-    /// Shortly after a turn, gets the pages on either side ready, one at a time.
-    private func warmNeighbors(after delay: Double = 0.12) {
+    /// Shortly after a turn, gets the pages around you ready, one small step at a time.
+    private func warmNeighbors(after delay: Double = 0.1) {
         warmWork?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.warmNext() }
         warmWork = work
@@ -186,20 +193,32 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
 
     private func warmNext() {
         guard flip == nil, let first = visible.first, let last = visible.last else { return }
-        var wanted: [PageKey] = []
-        var forward = last.key, backward = first.key
-        for _ in 0..<(spread ? 2 : 1) {
-            if let n = peek(after: forward) { wanted.append(n); forward = n }
+        // Two turns ahead the way you're going, one the other way.
+        let turn = spread ? 2 : 1
+        var after: [PageKey] = [], before: [PageKey] = []
+        var k = last.key
+        for _ in 0..<(goingForward ? turn * 2 : turn) {
+            guard let n = peek(after: k) else { break }
+            after.append(n); k = n
         }
-        for _ in 0..<(spread ? 2 : 1) {
-            if let n = peek(before: backward) { wanted.append(n); backward = n }
+        k = first.key
+        for _ in 0..<(goingForward ? turn : turn * 2) {
+            guard let n = peek(before: k) else { break }
+            before.append(n); k = n
         }
+        let wanted = goingForward ? after + before : before + after
         if let next = wanted.first(where: { pageCache[$0] == nil }) {
             pageController(next)?.warm(size: slot(0).size)
-            warmNeighbors(after: 0.03)
+        } else if let page = visible.first(where: { !$0.isLive }) {
+            page.goLive()
         } else {
+            for vc in pageCache.values where vc.through == nil {
+                if let back = backKey(vc.key) { vc.through = inkCache[back] }
+            }
             trimCache()
+            return
         }
+        warmNeighbors(after: 0.02)
     }
 
     /// Lets go of pages you've moved away from. (They used to pile up for the whole chapter.)
@@ -211,13 +230,14 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
         for key in Array(pageCache.keys) where !showing.contains(key) {
             let near: Bool
             switch key.chapter - chapter {
-            case 0: near = abs(key.page - page) <= 5
-            case 1: near = key.page <= 1
-            case -1: near = key.page >= before - 2
+            case 0: near = abs(key.page - page) <= 6
+            case 1: near = key.page <= 3
+            case -1: near = key.page >= before - 4
             default: near = false
             }
             if !near { pageCache[key] = nil }
         }
+        for key in Array(inkCache.keys) where pageCache[key] == nil { inkCache[key] = nil }
         for key in Array(layouts.keys) where abs(key - chapter) > 2 { layouts[key] = nil }
     }
 
@@ -263,9 +283,9 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
             vc.layoutOwner = l
             vc.textDelegate = self
             if key.page == 0 { vc.dropCap = l.dropCap }
+            vc.ink = ink(key, l)
             // Faint ink from the other side of the leaf, as in a real book.
-            let back = spread ? (left ? key.page - 1 : key.page + 1) : -1
-            if back >= 0, back < l.realPageCount { vc.showThrough = pageImage(l, page: back) }
+            if let back = backKey(key) { vc.through = inkCache[back] }
         }
         decorate(vc)
         vc.openness = openness
@@ -302,19 +322,37 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
         vc.applyDecorations()
     }
 
-    /// The ink of one page as an image (used, mirrored, for show-through).
-    private func pageImage(_ l: ChapterLayout, page: Int) -> UIImage? {
-        guard let geometry else { return nil }
-        let c = l.containers[page]
-        let glyphs = l.manager.glyphRange(for: c)
+    /// The page printed on the other side of this leaf.
+    private func backKey(_ key: PageKey) -> PageKey? {
+        guard spread else { return nil }
+        let page = key.page % 2 == 0 ? key.page - 1 : key.page + 1
+        return page >= 0 ? PageKey(chapter: key.chapter, page: page) : nil
+    }
+
+    /// One page's text as a picture.
+    private func ink(_ key: PageKey, _ l: ChapterLayout) -> UIImage? {
+        if let done = inkCache[key] { return done }
+        guard let geometry, key.page < l.realPageCount else { return nil }
+        let glyphs = l.manager.glyphRange(for: l.containers[key.page])
         guard glyphs.length > 0 else { return nil }
+        let pad = PageViewController.inkPad
+        let size = CGSize(width: geometry.textSize.width + pad * 2, height: geometry.textSize.height + pad * 2)
         let format = UIGraphicsImageRendererFormat()
         format.opaque = false
-        format.scale = min(2, UIScreen.main.scale)
+        format.scale = UIScreen.main.scale
         format.preferredRange = .standard
-        return UIGraphicsImageRenderer(size: geometry.textSize, format: format).image { _ in
-            l.manager.drawGlyphs(forGlyphRange: glyphs, at: .zero)
+        let cap = key.page == 0 ? l.dropCap : nil
+        let image = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+            let origin = CGPoint(x: pad, y: pad)
+            l.manager.drawBackground(forGlyphRange: glyphs, at: origin)
+            l.manager.drawGlyphs(forGlyphRange: glyphs, at: origin)
+            if let cap {
+                (cap.letter as NSString).draw(at: CGPoint(x: cap.origin.x + pad, y: cap.origin.y + pad),
+                                              withAttributes: [.font: cap.font, .foregroundColor: cap.color])
+            }
         }
+        inkCache[key] = image
+        return image
     }
 
     // MARK: - Narrator
@@ -441,6 +479,12 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
         let setter = Typesetter(style: session.style, accent: session.accent, textHeight: geometry?.textSize.height ?? 600)
         setter.applyHighlights(session.highlights(in: chapter), to: storage)
         storage.endEditing()
+        // The pictures of this chapter's pages are out of date now.
+        for key in Array(inkCache.keys) where key.chapter == chapter { inkCache[key] = nil }
+        let showing = visible.map(\.key)
+        for key in Array(pageCache.keys) where key.chapter == chapter && !showing.contains(key) { pageCache[key] = nil }
+        for vc in visible where vc.key.chapter == chapter && !vc.isLive { vc.ink = ink(vc.key, l) }
+        warmNeighbors()
     }
 
     private func key(after key: PageKey) -> PageKey? {
@@ -714,7 +758,7 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
         lay(keep)
         if completed {
             softTap.impactOccurred(intensity: 0.6)
-            landed()
+            landedSoon()
         }
     }
 
@@ -727,13 +771,46 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
     }
 
     func turn(forward: Bool) {
+        let now = CACurrentMediaTime()
+        let quick = now - lastTurn < 0.36
+        lastTurn = now
+        goingForward = forward
         if let f = flip {
             guard f.goal != nil else { return }   // a finger is holding the page
             cancelFlip()                          // land it now, so quick taps each turn a page
         }
+        // Tapping fast means skimming: pages change at once instead of waiting on each turn.
+        if quick, let pages = pagesBeside(forward: forward) {
+            lay(pages)
+            pageTick.selectionChanged()
+            landedSoon(0.15)
+            return
+        }
         guard beginFlip(forward: forward), let f = flip else { return bump() }
         pageTick.selectionChanged()
         settle(f, to: forward ? 1 : 0)
+    }
+
+    /// The pages one turn away.
+    private func pagesBeside(forward: Bool) -> [PageViewController]? {
+        guard let edge = forward ? visible.last?.key : visible.first?.key,
+              let near = forward ? key(after: edge) : key(before: edge) else { return nil }
+        var keys = [near]
+        if spread {
+            guard let far = forward ? key(after: near) : key(before: near) else { return nil }
+            keys = forward ? [near, far] : [far, near]
+        }
+        let pages = keys.compactMap { pageController($0) }
+        return pages.count == keys.count ? pages : nil
+    }
+
+    /// Saves your place a moment after a page lands. Several quick turns are saved once.
+    private func landedSoon(_ delay: Double = 0.05) {
+        anchor = currentPosition()
+        landedWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.landed() }
+        landedWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     @objc private func panned(_ g: UIPanGestureRecognizer) {
@@ -745,6 +822,7 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
             guard flip == nil else { return }
             softTap.prepare()
             let forward = g.velocity(in: stage).x < 0
+            goingForward = forward
             if !beginFlip(forward: forward) { bump() }
         case .changed:
             guard let f = flip, f.goal == nil else { return }
@@ -774,6 +852,7 @@ final class BookPagesController: UIViewController, UIGestureRecognizerDelegate, 
     }
 
     private func landed() {
+        landedWork?.cancel()
         guard let session, let first = visible.first else { return }
         let key = first.key
         var start = 0, end = 0
@@ -922,7 +1001,13 @@ final class PageViewController: UIViewController {
     var folio: String?
     var bookmarked = false
     var dropCap: PlacedDropCap?
-    var showThrough: UIImage?
+    /// Room around the picture of the text, for letters that lean past the edge.
+    static let inkPad: CGFloat = 8
+    var ink: UIImage? { didSet { inkView.image = ink } }
+    var through: UIImage? { didSet { throughView.image = through } }
+    /// The real, selectable text has taken over from the picture.
+    var isLive: Bool { container == nil || textView != nil }
+    private let inkView = UIImageView()
     /// How far the Duo is open: 1 flat, lower as it folds. The paper bows into the spine.
     var openness: CGFloat = 1 { didSet { applyFold(); applyBend() } }
     private let foldShade = CAGradientLayer()
@@ -964,36 +1049,14 @@ final class PageViewController: UIViewController {
         view.addSubview(grain)
         view.layer.addSublayer(gutter)
 
-        let textFrame = geometry.textFrame(leftPage: leftPage || !spread)
-        if let showThrough {
-            throughView.image = showThrough
-            throughView.frame = textFrame
-            throughView.transform = CGAffineTransform(scaleX: -1, y: 1)
-            throughView.isUserInteractionEnabled = false
-            view.addSubview(throughView)
-        }
+        let inkFrame = geometry.textFrame(leftPage: leftPage || !spread).insetBy(dx: -Self.inkPad, dy: -Self.inkPad)
+        throughView.frame = inkFrame
+        throughView.transform = CGAffineTransform(scaleX: -1, y: 1)
+        inkView.frame = inkFrame
+        view.addSubview(throughView)
+        view.addSubview(inkView)
 
-        if let container {
-            let frame = geometry.textFrame(leftPage: leftPage || !spread)
-            let tv = PageTextView(frame: frame, textContainer: container)
-            tv.chapter = key.chapter
-            tv.isEditable = false
-            tv.isSelectable = true
-            tv.isScrollEnabled = false
-            tv.backgroundColor = .clear
-            tv.textContainerInset = .zero
-            tv.dataDetectorTypes = []
-            tv.showsVerticalScrollIndicator = false
-            tv.delegate = textDelegate
-            tv.tintColor = theme.isDark ? UIColor(rgb: "#e9c983") : UIColor(rgb: "#2f6b57")
-            view.addSubview(tv)
-            textView = tv
-            if let dropCap {
-                dropCapView.cap = dropCap
-                dropCapView.frame = textFrame
-                view.addSubview(dropCapView)
-            }
-        } else if let pdfPage {
+        if container == nil, let pdfPage {
             let pv = PDFPageDrawingView(page: pdfPage)
             let inset: CGFloat = 18
             pv.frame = view.bounds.insetBy(dx: inset, dy: inset + 14)
@@ -1025,8 +1088,42 @@ final class PageViewController: UIViewController {
         applyFold()
     }
 
+    /// Swaps the picture for real text you can select, once the page is at rest.
+    func goLive() {
+        guard textView == nil, let container, isViewLoaded else { return }
+        let frame = geometry.textFrame(leftPage: leftPage || !spread)
+        let tv = PageTextView(frame: frame, textContainer: container)
+        tv.chapter = key.chapter
+        tv.isEditable = false
+        tv.isSelectable = true
+        tv.isScrollEnabled = false
+        tv.backgroundColor = .clear
+        tv.textContainerInset = .zero
+        tv.dataDetectorTypes = []
+        tv.showsVerticalScrollIndicator = false
+        tv.delegate = textDelegate
+        tv.tintColor = theme.isDark ? UIColor(rgb: "#e9c983") : UIColor(rgb: "#2f6b57")
+        view.insertSubview(tv, aboveSubview: inkView)
+        textView = tv
+        if let cap = dropCap {
+            // Only as big as the letter itself.
+            let pad = Self.inkPad
+            let letter = (cap.letter as NSString).size(withAttributes: [.font: cap.font])
+            dropCapView.cap = PlacedDropCap(letter: cap.letter, font: cap.font, color: cap.color, origin: CGPoint(x: pad, y: 0))
+            dropCapView.frame = CGRect(x: frame.minX + cap.origin.x - pad, y: frame.minY + cap.origin.y,
+                                       width: letter.width + pad * 2, height: letter.height)
+            view.insertSubview(dropCapView, aboveSubview: tv)
+        }
+        // Let the text draw first, so there's no blink between the two.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in self?.inkView.isHidden = true }
+    }
+
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        // Without this the spine shadow slides into place instead of just being there.
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
         let b = view.bounds
         let text = geometry.textFrame(leftPage: leftPage || !spread)
         headLabel.frame = CGRect(x: text.minX, y: max(20, geometry.top - 38), width: text.width, height: 18)
@@ -1052,7 +1149,7 @@ final class PageViewController: UIViewController {
         foldShade.frame = view.bounds
         foldShade.isHidden = bend < 0.005
         guard bend >= 0.005 else { return }
-        let deep = UIColor.black.withAlphaComponent(min(0.45, 0.05 + bend * 0.3)).cgColor
+        let deep = UIColor.black.withAlphaComponent(min(0.45, 0.05 * min(1, bend / 0.15) + bend * 0.3)).cgColor
         let mid = UIColor.black.withAlphaComponent(bend * (theme.isDark ? 0.18 : 0.1)).cgColor
         let soft = UIColor.black.withAlphaComponent(bend * 0.03).cgColor
         let edge = UIColor.white.withAlphaComponent(theme.isDark ? 0 : bend * 0.08).cgColor
@@ -1162,7 +1259,7 @@ final class PageViewController: UIViewController {
         }
         // The deep crease where the page disappears into the spine.
         let gap = w - x
-        let edge = UIColor.black.withAlphaComponent(min(0.45, (0.12 + Double(bend) * 0.3) * shadeAmount)).cgColor
+        let edge = UIColor.black.withAlphaComponent(min(0.45, (0.12 * min(1, Double(bend) / 0.15) + Double(bend) * 0.3) * shadeAmount)).cgColor
         let clear = UIColor.black.withAlphaComponent(0).cgColor
         crevice.frame = leftPage ? CGRect(x: x - 2, y: 0, width: gap + 2, height: h) : CGRect(x: 0, y: 0, width: gap + 2, height: h)
         crevice.colors = leftPage ? [clear, edge] : [edge, clear]
@@ -1171,6 +1268,9 @@ final class PageViewController: UIViewController {
 
     func applyDecorations() {
         guard isViewLoaded else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
         view.backgroundColor = theme.paper
         grain.alpha = theme.isDark ? 0.05 : 0.07
         throughView.alpha = theme.isDark ? 0.03 : 0.022

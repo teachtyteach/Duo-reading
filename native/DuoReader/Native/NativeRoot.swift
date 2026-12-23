@@ -10,6 +10,17 @@ final class HingeBox {
     /// 0 closed … 1 flat. Nil until the Duo reports it.
     var openness: Double?
     var full = true
+
+    /// Pressing on the screen flexes the hinge a few degrees. That isn't folding, so the last
+    /// stretch before flat counts as flat. Beyond it, the bend starts from nothing.
+    func read(_ raw: Double, fullyOpen: Bool) {
+        if full {
+            if !fullyOpen && raw < 0.92 { full = false }
+        } else if fullyOpen || raw > 0.955 {
+            full = true
+        }
+        openness = full ? 1 : min(1, raw / 0.95)
+    }
 }
 
 /// Decides what the Duo shows: the cover when folded, the library and two-page reader when open.
@@ -52,6 +63,17 @@ struct NativeRoot: View {
             }
             .onChange(of: folded) { _, isFolded in
                 if isFolded { FoldFeel.shared.closedShut() }
+                if !isFolded, let id = store.outerChoice {
+                    // Unfolded right after a swipe: open the book that was showing.
+                    store.outerChoice = nil
+                    if id != store.currentID, store.book(id) != nil, session?.narrator.isActive != true {
+                        store.select(id)
+                        if session?.book.id != id {
+                            session?.close()
+                            session = nil
+                        }
+                    }
+                }
                 if isFolded, let session {
                     session.pause()
                 } else if isFolded, let book = store.current {
@@ -79,12 +101,17 @@ struct NativeRoot: View {
         // Dark around the library; while reading, the reader sets light or dark to match the page.
         .preferredColorScheme(session == nil ? .dark : nil)
         .modifier(HingeReader { openness, fullyOpen in
-            hinge.openness = openness
-            hinge.full = fullyOpen
-            if let openness {
-                if !fullyOpen { FoldFeel.shared.moving(openness: openness) }
-                session?.hingeMoved(openness: openness, fullyOpen: fullyOpen)
+            guard let raw = openness else {
+                hinge.openness = nil
+                hinge.full = true
+                return
             }
+            let wasFlat = hinge.full
+            hinge.read(raw, fullyOpen: fullyOpen)
+            if hinge.full && wasFlat { return }      // still flat: nothing to do
+            let now = hinge.openness ?? 1
+            if !hinge.full { FoldFeel.shared.moving(openness: now) }
+            session?.hingeMoved(openness: now, fullyOpen: hinge.full)
         })
         .onOpenURL { url in
             if url.isFileURL {
@@ -197,28 +224,7 @@ struct LandingShade: View, Animatable {
     }
 }
 
-/// A satin bookmark ribbon with a forked end. It sways a little as you tilt the phone.
-struct SatinRibbon: View {
-    @ObservedObject private var tilt = Tilt.shared
-
-    var body: some View {
-        RibbonShape()
-            .fill(LinearGradient(colors: [Color(rgb: "#7d1f22"), Color(rgb: "#b23a36"), Color(rgb: "#8a2427")],
-                                 startPoint: .leading, endPoint: .trailing))
-            .overlay(
-                RibbonShape().fill(LinearGradient(colors: [.white.opacity(0), .white.opacity(0.28), .white.opacity(0)],
-                                                  startPoint: UnitPoint(x: 0.2 + tilt.x * 0.3, y: 0),
-                                                  endPoint: UnitPoint(x: 0.8 + tilt.x * 0.3, y: 1)))
-            )
-            .shadow(color: .black.opacity(0.45), radius: 3, x: 1, y: 2)
-            .rotationEffect(.degrees(tilt.x * 4), anchor: .top)
-            .animation(.interpolatingSpring(stiffness: 60, damping: 7), value: tilt.x)
-            .onAppear { tilt.start() }
-            .onDisappear { tilt.stop() }
-            .accessibilityHidden(true)
-    }
-}
-
+/// A little bookmark ribbon with a forked end.
 struct RibbonShape: Shape {
     func path(in rect: CGRect) -> Path {
         var p = Path()
@@ -250,191 +256,5 @@ struct HingeReader: ViewModifier {
         } else {
             content
         }
-    }
-}
-
-/// The folded Duo: just the cover of the book you're reading. Swipe to pick another book.
-struct OuterCoverView: View {
-    @EnvironmentObject private var store: LibraryStore
-    @State private var selection: String?
-    @State private var landed: CGFloat = 0
-    /// The order of covers is fixed while you swipe, so books don't jump around.
-    @State private var order: [String] = []
-    @State private var pendingSelect: DispatchWorkItem?
-
-    private static func freshOrder(_ store: LibraryStore) -> [String] {
-        var list = Array(store.sortedByRecent.prefix(12)).map(\.id)
-        if let current = store.current?.id {
-            list.removeAll { $0 == current }
-            list.insert(current, at: 0)
-        }
-        return list
-    }
-
-    private var books: [BookRecord] {
-        let ids = order.isEmpty ? Self.freshOrder(store) : order
-        return ids.compactMap { store.book($0) }
-    }
-
-    var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-            if books.isEmpty {
-                VStack(spacing: 10) {
-                    Text("Duo Reader").font(DR.display(40)).foregroundStyle(DR.cream)
-                    Text("Open to add a book").font(DR.sans(14)).foregroundStyle(DR.cream.opacity(0.6))
-                }
-            } else {
-                // One cover per page, the full width of the screen (art can run under the case);
-                // swipe sideways for the next book.
-                GeometryReader { geo in
-                    let inset = geo.safeAreaInsets
-                    let full = CGSize(width: geo.size.width + inset.leading + inset.trailing,
-                                      height: geo.size.height + inset.top + inset.bottom)
-                    ScrollView(.horizontal) {
-                        LazyHStack(spacing: 0) {
-                            ForEach(books) { book in
-                                FullCover(book: book, leadingInset: inset.leading, active: book.id == selection)
-                                    .frame(width: full.width, height: full.height)
-                                    .id(book.id)
-                            }
-                        }
-                        .scrollTargetLayout()
-                    }
-                    .scrollTargetBehavior(.paging)
-                    .scrollIndicators(.hidden)
-                    .scrollPosition(id: $selection)
-                    .ignoresSafeArea()
-                }
-                // Folding shut: the cover comes down out of the shadow of the closing half
-                // and settles, the light sweeping across it from the spine.
-                .scaleEffect(1 + 0.03 * (1 - landed))
-                .overlay {
-                    LandingShade(progress: landed)
-                        .ignoresSafeArea()
-                        .allowsHitTesting(false)
-                }
-            }
-        }
-        .onAppear {
-            order = Self.freshOrder(store)
-            selection = store.current?.id ?? books.first?.id
-            landed = 0
-            withAnimation(.timingCurve(0.2, 0.7, 0.25, 1, duration: 0.75)) { landed = 1 }
-        }
-        .onChange(of: selection) { _, id in
-            guard let id, id != store.current?.id else { return }
-            UISelectionFeedbackGenerator().selectionChanged()
-            // Wait until the swipe has settled before doing any work, so swiping stays smooth.
-            pendingSelect?.cancel()
-            let work = DispatchWorkItem {
-                guard selection == id else { return }
-                store.select(id)
-                store.writeWidgetSnapshot()
-            }
-            pendingSelect = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: work)
-        }
-        .preferredColorScheme(.dark)
-        .statusBarHidden(true)
-    }
-}
-
-/// One book's cover filling the outer screen.
-struct FullCover: View {
-    let book: BookRecord
-    var leadingInset: CGFloat = 0
-    /// Only the cover in view catches the light; the others stay still (keeps swiping smooth).
-    var active = true
-    @EnvironmentObject private var store: LibraryStore
-
-    private var whereLine: String? {
-        guard book.progress > 0.001 else { return nil }
-        if book.format == .pdf { return "Page \(book.position.offset + 1)" }
-        let numeral = book.currentNumeral
-        let chapter = numeral.isEmpty ? "Chapter \(book.position.chapter + 1)" : "Chapter \(numeral)"
-        if let page = book.pageNumber { return "\(chapter) · page \(page)" }
-        return "\(chapter) · \(Int((book.progress * 100).rounded()))%"
-    }
-
-    var body: some View {
-        GeometryReader { geo in
-            ZStack(alignment: .bottom) {
-                if let image = store.coverImage(for: book, size: .full) {
-                    // The whole cover, never cropped. Any space around it is filled with a
-                    // soft blur of the same art.
-                    ZStack {
-                        if let wash = store.backdrop(for: book) {
-                            Image(uiImage: wash)
-                                .resizable()
-                                .aspectRatio(contentMode: .fill)
-                                .frame(width: geo.size.width, height: geo.size.height)
-                                .clipped()
-                                .overlay(Color.black.opacity(0.25))
-                        }
-                        Image(uiImage: image)
-                            .resizable()
-                            .aspectRatio(contentMode: .fit)
-                            .overlay { if active { Sheen() } }
-                            .shadow(color: .black.opacity(0.35), radius: 8)
-                            .frame(width: geo.size.width, height: geo.size.height)
-                    }
-                    // Real cover art stays untouched; your place sits on a small glass tab.
-                    if let whereLine {
-                        HStack(spacing: 8) {
-                            RibbonShape()
-                                .fill(LinearGradient(colors: [Color(rgb: "#8a2427"), Color(rgb: "#b23a36")],
-                                                     startPoint: .leading, endPoint: .trailing))
-                                .frame(width: 9, height: 15)
-                            Text(whereLine)
-                                .font(DR.sans(13, weight: .medium))
-                                .foregroundStyle(.white)
-                        }
-                        .padding(.horizontal, 14)
-                        .frame(height: 34)
-                        .glass(Capsule())
-                        .environment(\.colorScheme, .dark)
-                        .padding(.bottom, 20)
-                    }
-                } else {
-                    Group {
-                        if active {
-                            ShimmerCover(book: book, footer: whereLine, contentInset: leadingInset)
-                        } else {
-                            GeneratedCover(book: book, footer: whereLine, contentInset: leadingInset)
-                        }
-                    }
-                    .frame(width: geo.size.width, height: geo.size.height)
-                }
-                // Spine at the fold side, and a soft sheen like cloth or paper.
-                HStack(spacing: 0) {
-                    LinearGradient(stops: [
-                        .init(color: .black.opacity(0.5), location: 0),
-                        .init(color: .black.opacity(0.12), location: 0.55),
-                        .init(color: .white.opacity(0.07), location: 0.8),
-                        .init(color: .clear, location: 1)
-                    ], startPoint: .leading, endPoint: .trailing)
-                    .frame(width: 28)
-                    Spacer()
-                }
-                .allowsHitTesting(false)
-                LinearGradient(stops: [
-                    .init(color: .white.opacity(0.09), location: 0),
-                    .init(color: .clear, location: 0.4),
-                    .init(color: .clear, location: 0.7),
-                    .init(color: .black.opacity(0.22), location: 1)
-                ], startPoint: .topLeading, endPoint: .bottomTrailing)
-                .allowsHitTesting(false)
-
-                // The ribbon marking your page, hanging out of the bottom of the book.
-                if active && book.progress > 0.001 && !book.finished && !book.hasCover {
-                    SatinRibbon()
-                        .frame(width: 24, height: min(150, geo.size.height * 0.2))
-                        .position(x: geo.size.width * 0.8, y: geo.size.height - min(150, geo.size.height * 0.2) / 2 + 4)
-                }
-            }
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(book.title). \(whereLine ?? "Not started"). Open the phone to read.")
     }
 }

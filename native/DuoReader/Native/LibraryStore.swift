@@ -17,6 +17,10 @@ final class LibraryStore: ObservableObject {
     @Published private(set) var books: [BookRecord] = []
     @Published var currentID: String?
     @Published var importMessage: String?
+    /// The cover showing on the outer screen, the moment a swipe lands (before it's opened).
+    var outerChoice: String?
+    /// Goes up when a book's cover changes, so finished pictures of it are made again.
+    private(set) var coverVersion: [String: Int] = [:]
 
     static let palette = ["#17463a", "#5a1a1e", "#1c2a4f", "#3e2342", "#7a5718", "#2c3440",
                           "#1d4b52", "#7c3318", "#2f4a2a", "#23264a", "#4a2a1c", "#3b4a5a"]
@@ -105,7 +109,7 @@ final class LibraryStore: ObservableObject {
     func coverURL(for id: String) -> URL { folder(for: id).appendingPathComponent("cover.jpg") }
 
     /// Covers are decoded at the size they're shown, not at full size every time.
-    enum CoverSize: Int, CaseIterable { case small = 480, large = 1300, full = 2200 }
+    enum CoverSize: Int, CaseIterable { case small = 480, large = 1600, full = 2200 }
 
     private let coverCache: NSCache<NSString, UIImage> = {
         let c = NSCache<NSString, UIImage>()
@@ -138,11 +142,12 @@ final class LibraryStore: ObservableObject {
     private func forgetCover(_ id: String) {
         for size in CoverSize.allCases { coverCache.removeObject(forKey: "\(id)|\(size.rawValue)" as NSString) }
         backdropCache[id] = nil
+        coverVersion[id, default: 0] += 1
         try? FileManager.default.removeItem(at: smallCoverURL(for: id))
         lastWidgetCover = ""
     }
 
-    nonisolated private static func decode(_ url: URL, maxPixel: Int) -> UIImage? {
+    nonisolated static func decode(_ url: URL, maxPixel: Int) -> UIImage? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -427,27 +432,15 @@ final class LibraryStore: ObservableObject {
                 }
             }
         }
-        // Add any built-in classics that aren't here yet (and weren't removed).
-        let hidden = Set(UserDefaults.standard.stringArray(forKey: "hiddenBuiltins") ?? [])
         var changed = false
-        let seeded = UserDefaults.standard.integer(forKey: "builtinsVersion") >= 1 && !books.isEmpty
-        for (i, entry) in (seeded ? [] : Builtins.catalog()).enumerated() where !hidden.contains(entry.id) && !books.contains(where: { $0.id == entry.id }) {
-            var record = BookRecord(id: entry.id, title: entry.title, author: entry.author, format: .builtin,
-                                    clothHex: Self.palette[i % Self.palette.count])
-            record.builtinKey = entry.key
-            record.added = Date(timeIntervalSince1970: 1_700_000_000 - Double(i))
-            record.chapterTitles = entry.chapterTitles
-            record.chapterNumerals = entry.chapterNumerals
-            record.chapterWeights = entry.chapterWeights
-            books.append(record)
-            changed = true
+        if UserDefaults.standard.integer(forKey: "builtinsVersion") < 2 {
+            // The app no longer comes with books on the shelf. Take away the ones never started.
+            let before = books.count
+            books.removeAll { $0.format == .builtin && $0.progress <= 0.001 && $0.bookmarks.isEmpty && $0.highlights.isEmpty }
+            changed = books.count != before
+            UserDefaults.standard.set(2, forKey: "builtinsVersion")
         }
-        if books.contains(where: { $0.id == "classlib:holmes" }), UserDefaults.standard.string(forKey: "nativeCurrentBook") == nil {
-            currentID = "classlib:holmes"
-        } else {
-            currentID = UserDefaults.standard.string(forKey: "nativeCurrentBook")
-        }
-        UserDefaults.standard.set(1, forKey: "builtinsVersion")
+        currentID = UserDefaults.standard.string(forKey: "nativeCurrentBook")
         if changed { saveNow() }
     }
 
@@ -540,18 +533,8 @@ final class LibraryStore: ObservableObject {
     }
 }
 
-/// The classic books that ship inside the app.
+/// Text of the classics that used to come on the shelf, for any you had already started.
 enum Builtins {
-    struct Entry {
-        let id: String
-        let key: String
-        let title: String
-        let author: String
-        let chapterTitles: [String]
-        let chapterNumerals: [String]
-        let chapterWeights: [Int]
-    }
-
     private static var fileCache: [String: [[String: Any]]] = [:]
 
     private static let lock = NSLock()
@@ -567,22 +550,6 @@ enum Builtins {
               let books = json["books"] as? [[String: Any]] else { return [] }
         fileCache[file] = books
         return books
-    }
-
-    static func catalog() -> [Entry] {
-        var out: [Entry] = []
-        for file in ["classlib", "storylib"] {
-            for book in books(in: file) {
-                guard let id = book["id"] as? String else { continue }
-                let key = "\(file):\(id)"
-                let chapters = convert(book)
-                out.append(Entry(id: key, key: key, title: book["title"] as? String ?? "Untitled",
-                                 author: book["author"] as? String ?? "",
-                                 chapterTitles: chapters.map(\.title), chapterNumerals: chapters.map(\.numeral),
-                                 chapterWeights: chapters.map { max(1, $0.characterCount) }))
-            }
-        }
-        return out
     }
 
     static func chapters(for key: String) -> [ChapterContent]? {

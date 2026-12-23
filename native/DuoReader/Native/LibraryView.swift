@@ -1,7 +1,8 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// The open-screen library: the current book large on the left, its details on the right, the shelf below.
+/// Home, open flat: your book on the left half, everything about it on the right half.
+/// Nothing crosses the fold.
 struct LibraryView: View {
     @EnvironmentObject private var store: LibraryStore
     var onOpen: (BookRecord) -> Void
@@ -15,51 +16,46 @@ struct LibraryView: View {
 
     var body: some View {
         GeometryReader { geo in
-            let book = store.current
-            // Open flat, the Duo's fold runs top to bottom. Turned upright, it runs across.
-            let portrait = geo.size.height > geo.size.width
-            let shelfHeight: CGFloat = min(128, geo.size.height * 0.16)
+            let inset = geo.safeAreaInsets
+            // The real middle of the screen, whatever the camera or a case takes from the sides.
+            let full = CGSize(width: geo.size.width + inset.leading + inset.trailing,
+                              height: geo.size.height + inset.top + inset.bottom)
+            let portrait = full.height > full.width
             ZStack {
-                background(book, size: geo.size)
-
-                // The Duo's hinge, barely there.
-                LinearGradient(colors: [.clear, .black.opacity(0.22), .white.opacity(0.05), .clear],
-                               startPoint: portrait ? .top : .leading, endPoint: portrait ? .bottom : .trailing)
-                    .frame(width: portrait ? geo.size.width + 200 : 10, height: portrait ? 10 : geo.size.height + 200)
-                    .position(x: geo.size.width / 2, y: geo.size.height / 2)
-                    .allowsHitTesting(false)
-
-                VStack(spacing: 0) {
-                    header
-                        .padding(.horizontal, 34)
-                        .padding(.top, 10)
-
-                    if let book {
-                        if portrait {
-                            // Book on the top half, details on the bottom half, shelf below.
-                            hero(book, height: min(geo.size.height * 0.34, 400))
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            details(book)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                                .padding(.top, 34)
-                        } else {
-                            HStack(spacing: 0) {
-                                hero(book, height: min(geo.size.height - shelfHeight - 150, 380))
-                                    .frame(width: geo.size.width / 2)
-                                details(book)
-                                    .frame(width: geo.size.width / 2, alignment: .leading)
-                            }
-                            .frame(maxHeight: .infinity)
+                Color(rgb: "#121110").ignoresSafeArea()
+                if let book = store.current {
+                    if portrait {
+                        // Upright, the fold runs across: book above it, details below.
+                        let half = max(200, full.height / 2 - inset.top)
+                        VStack(spacing: 0) {
+                            hero(book, height: min(half - 70, (geo.size.width - 100) / 0.72))
+                                .frame(maxWidth: .infinity)
+                                .frame(height: half)
+                            details(book, top: 22, side: 44, compact: true)
+                                .frame(maxHeight: .infinity)
                         }
                     } else {
-                        emptyState.frame(maxHeight: .infinity)
+                        let half = max(200, full.width / 2 - inset.leading)
+                        HStack(spacing: 0) {
+                            hero(book, height: min(geo.size.height - 70, (half - 90) / 0.7))
+                                .frame(width: half)
+                                .frame(maxHeight: .infinity)
+                            details(book, top: 78, side: 32)
+                                .frame(maxWidth: .infinity)
+                        }
                     }
-
-                    shelf(height: shelfHeight)
-                        .padding(.bottom, 12)
+                } else {
+                    emptyState
                 }
             }
-            .animation(.easeInOut(duration: 0.55), value: book?.id)
+            .frame(width: geo.size.width, height: geo.size.height)
+            .overlay(alignment: .topTrailing) {
+                if store.current != nil {
+                    addButton
+                        .padding(.top, 14)
+                        .padding(.trailing, 20)
+                }
+            }
         }
         .environment(\.colorScheme, .dark)
         .sheet(item: $coverFor) { b in
@@ -102,202 +98,180 @@ struct LibraryView: View {
 
     // MARK: - Pieces
 
-    /// Books with cover art sit on a soft, blurred wash of that art (like album art in Music).
-    /// Drawn covers sit on their cloth color.
-    private func background(_ book: BookRecord?, size: CGSize) -> some View {
-        let g = DR.ground(for: book?.clothHex ?? "#17463a")
-        let wash = book.flatMap { store.backdrop(for: $0) }
-        return ZStack {
-            RadialGradient(colors: [g.top, g.mid, g.bottom], center: UnitPoint(x: 0.28, y: 0.3),
-                           startRadius: 10, endRadius: max(size.width, size.height) * 0.85)
-            if let wash {
-                Image(uiImage: wash)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                    .frame(width: size.width, height: size.height)
-                    .clipped()
-                    .overlay(Color.black.opacity(0.42))
-            }
-            GrainOverlay(opacity: 0.12)
-            // Vignette.
-            RadialGradient(colors: [.clear, .black.opacity(0.4)], center: .center,
-                           startRadius: min(size.width, size.height) * 0.35, endRadius: max(size.width, size.height) * 0.75)
-        }
-        .ignoresSafeArea()
-    }
-
-    private var header: some View {
-        HStack {
-            Text("Duo Reader")
-                .font(DR.display(24))
+    private var addButton: some View {
+        Menu {
+            Button { importing = true } label: { Label("Add from Files", systemImage: "folder") }
+            Button { gettingBooks = true } label: { Label("Browse Free Classics", systemImage: "books.vertical") }
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 17, weight: .medium))
                 .foregroundStyle(DR.cream)
-            Spacer()
-            Button {
-                gettingBooks = true
-            } label: {
-                HStack(spacing: 7) {
-                    Image(systemName: "books.vertical")
-                        .font(.system(size: 14, weight: .medium))
-                    Text("Free books")
-                        .font(DR.sans(14, weight: .medium))
-                }
-                .foregroundStyle(DR.cream)
-                .padding(.horizontal, 16)
-                .frame(height: 40)
-                .glass(Capsule())
-            }
-            .buttonStyle(PressableStyle())
-            .padding(.trailing, 6)
-            Button {
-                importing = true
-            } label: {
-                Image(systemName: "plus")
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(DR.cream)
-                    .frame(width: 40, height: 40)
-                    .glass(Circle())
-            }
-            .accessibilityLabel("Add books")
+                .frame(width: 44, height: 44)
+                .glass(Circle())
         }
-        .frame(height: 48)
+        .accessibilityLabel("Add books")
     }
 
     private func hero(_ book: BookRecord, height: CGFloat) -> some View {
-        Button {
-            onOpen(book)
-        } label: {
-            Book3D(book: book, height: max(160, height), shimmer: active)
-                .id(book.id)
-                .transition(.asymmetric(insertion: .scale(scale: 0.94).combined(with: .opacity), removal: .opacity))
-        }
-        .buttonStyle(PressableStyle())
-        .contextMenu {
-            Button { coverFor = book } label: { Label("Change Cover…", systemImage: "photo.on.rectangle") }
-        }
-        .accessibilityHint("Opens the book")
-    }
-
-    private func details(_ book: BookRecord) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text(statusLine(book))
-                .font(DR.sans(13, weight: .medium))
-                .foregroundStyle(DR.cream.opacity(0.62))
-                .lineLimit(1)
-                .padding(.bottom, 14)
-
-            Text(book.title)
-                .font(DR.display(54))
-                .foregroundStyle(DR.cream)
-                .lineSpacing(-6)
-                .lineLimit(3)
-                .minimumScaleFactor(0.5)
-                .fixedSize(horizontal: false, vertical: true)
-
-            if !book.author.isEmpty {
-                Text(book.author)
-                    .font(DR.display(21, italic: true))
-                    .foregroundStyle(DR.gold.opacity(0.85))
-                    .padding(.top, 10)
+        let height = max(160, height)
+        return ZStack {
+            // The cover's own colors, glowing softly on the table around it.
+            Group {
+                if let art = store.coverImage(for: book, size: .small) {
+                    Image(uiImage: art).resizable()
+                } else {
+                    Rectangle().fill(Color(rgb: book.clothHex))
+                }
             }
-
-            ChapterSegments(weights: book.format == .pdf ? [1] : book.chapterWeights, progress: book.progress)
-                .frame(maxWidth: 360)
-                .padding(.top, 26)
-
-            HStack {
-                Text(pageLine(book))
-                Spacer()
-                if book.minutesLeft > 0 && book.progress > 0 { Text(timeLeft(book.minutesLeft)) }
-            }
-            .font(DR.sans(12.5))
-            .foregroundStyle(DR.cream.opacity(0.6))
-            .frame(maxWidth: 360)
-            .padding(.top, 10)
+            .frame(width: height * 0.76, height: height * 1.02)
+            .blur(radius: 64)
+            .opacity(0.5)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
 
             Button {
-                if book.progress >= 0.999 { store.startOver(book.id) }
                 onOpen(book)
             } label: {
-                HStack(spacing: 9) {
-                    Image(systemName: "play.fill").font(.system(size: 13))
-                    Text(book.progress <= 0.001 ? "Start reading" : (book.progress >= 0.999 ? "Read again" : "Resume"))
-                        .font(DR.sans(16, weight: .semibold))
-                }
-                .foregroundStyle(Color(rgb: "#13201b"))
-                .padding(.horizontal, 24)
-                .frame(height: 48)
-                .background(Capsule().fill(DR.cream))
-                .shadow(color: .black.opacity(0.3), radius: 10, y: 4)
+                Book3D(book: book, height: height, shimmer: active)
             }
             .buttonStyle(PressableStyle())
-            .padding(.top, 26)
+            .contextMenu { menu(book) }
+            .accessibilityHint("Opens the book")
         }
-        .padding(.leading, 40)
-        .padding(.trailing, 44)
+        .id(book.id)
+        .transition(.opacity)
     }
 
-    private func shelf(height: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("On your shelf")
-                    .font(DR.display(23))
-                    .foregroundStyle(DR.cream)
-                Spacer()
-                Text(store.books.count == 1 ? "1 book" : "\(store.books.count) books")
-                    .font(DR.sans(12.5))
-                    .foregroundStyle(DR.cream.opacity(0.55))
-            }
-            .padding(.horizontal, 34)
+    @ViewBuilder
+    private func menu(_ book: BookRecord) -> some View {
+        Button { onOpen(book) } label: { Label("Open", systemImage: "book") }
+        Button { coverFor = book } label: { Label("Change Cover…", systemImage: "photo.on.rectangle") }
+        Button(role: .destructive) { confirmRemove = book } label: { Label("Remove", systemImage: "trash") }
+    }
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .bottom, spacing: 24) {
-                    ForEach(store.sortedByRecent) { b in
-                        VStack(spacing: 6) {
-                            Book3D(book: b, height: height)
-                            // How far you are in each book, as a thin line under it.
-                            ZStack(alignment: .leading) {
-                                Capsule().fill(DR.cream.opacity(0.14))
-                                Capsule().fill(DR.gold)
-                                    .frame(width: (height * 0.6) * CGFloat(min(1, max(0, b.progress))))
-                            }
-                            .frame(width: height * 0.6, height: 2)
-                            .opacity(b.progress > 0.001 ? 1 : 0)
-                            Circle()
-                                .fill(DR.gold)
-                                .frame(width: 4, height: 4)
-                                .opacity(b.id == store.current?.id ? 1 : 0)
+    private func details(_ book: BookRecord, top: CGFloat, side: CGFloat, compact: Bool = false) -> some View {
+        let others = store.sortedByRecent.filter { $0.id != book.id }
+        let soft = DR.cream.opacity(0.62)
+        return VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 0) {
+                if !book.author.isEmpty {
+                    Text(book.author)
+                        .font(DR.display(20, italic: true))
+                        .foregroundStyle(soft)
+                        .lineLimit(1)
+                }
+                Text(book.title)
+                    .font(DR.display(compact ? 38 : (book.title.count > 34 ? 36 : 48)))
+                    .foregroundStyle(DR.cream)
+                    .lineLimit(compact ? 2 : 3)
+                    .minimumScaleFactor(0.6)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 2)
+                Text(statusLine(book))
+                    .font(DR.sans(14))
+                    .foregroundStyle(soft)
+                    .lineLimit(1)
+                    .padding(.top, 6)
+
+                HStack(spacing: 18) {
+                    Button {
+                        if book.progress >= 0.999 { store.startOver(book.id) }
+                        onOpen(book)
+                    } label: {
+                        Text(book.progress <= 0.001 ? "Start reading" : (book.progress >= 0.999 ? "Read again" : "Resume"))
+                            .font(DR.sans(16, weight: .semibold))
+                            .foregroundStyle(Color(rgb: "#121110"))
+                            .padding(.horizontal, 26)
+                            .frame(height: 48)
+                            .background(Capsule().fill(DR.cream))
+                    }
+                    .buttonStyle(PressableStyle())
+                    if book.progress > 0.001 {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(pageLine(book))
+                            if book.minutesLeft > 0 { Text(timeLeft(book.minutesLeft)) }
                         }
-                        .accessibilityValue(b.progress > 0.001 ? "\(Int((b.progress * 100).rounded())) percent read" : "Not started")
-                        .onTapGesture {
-                            if b.id == store.current?.id {
-                                onOpen(b)
-                            } else {
-                                UISelectionFeedbackGenerator().selectionChanged()
-                                withAnimation(.spring(response: 0.45, dampingFraction: 0.86)) { store.select(b.id) }
-                            }
-                        }
-                        .contextMenu {
-                            Button { onOpen(b) } label: { Label("Open", systemImage: "book") }
-                            Button { coverFor = b } label: { Label("Change Cover…", systemImage: "photo.on.rectangle") }
-                            Button(role: .destructive) { confirmRemove = b } label: { Label("Remove", systemImage: "trash") }
-                        }
+                        .font(DR.sans(13))
+                        .monospacedDigit()
+                        .foregroundStyle(soft)
                     }
                 }
-                .padding(.horizontal, 34)
-                .padding(.top, 6)
-                .padding(.bottom, 4)
+                .padding(.top, 24)
+
+                if book.progress > 0.001 {
+                    ProgressLine(value: book.progress, height: 3).padding(.top, 24)
+                }
+            }
+            .padding(.leading, side)
+            .padding(.trailing, 28)
+            .padding(.top, top)
+
+            Spacer(minLength: 16)
+
+            if !others.isEmpty {
+                Text(others.count == 1 ? "Your other book" : "Your other books")
+                    .font(DR.sans(13))
+                    .foregroundStyle(soft)
+                    .padding(.leading, side)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(alignment: .bottom, spacing: 20) {
+                        ForEach(others) { b in shelfBook(b, height: compact ? 98 : 126) }
+                    }
+                    .padding(.leading, side)
+                    .padding(.trailing, 28)
+                }
+                .frame(height: compact ? 130 : 162)
+                .padding(.bottom, 14)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func shelfBook(_ b: BookRecord, height: CGFloat) -> some View {
+        Button {
+            UISelectionFeedbackGenerator().selectionChanged()
+            withAnimation(.easeInOut(duration: 0.3)) { store.select(b.id) }
+        } label: {
+            VStack(alignment: .leading, spacing: 9) {
+                Book3D(book: b, height: height)
+                ProgressLine(value: b.progress, height: 2)
+                    .frame(width: height * 0.57)
+                    .opacity(b.progress > 0.001 ? 1 : 0)
+            }
+        }
+        .buttonStyle(PressableStyle())
+        .contextMenu { menu(b) }
+        .accessibilityValue(b.progress > 0.001 ? "\(Int((b.progress * 100).rounded())) percent read" : "Not started")
     }
 
     private var emptyState: some View {
-        VStack(spacing: 14) {
-            Text("Your shelf is empty")
-                .font(DR.display(34))
+        VStack(spacing: 12) {
+            Text("Add your first book")
+                .font(DR.display(40))
                 .foregroundStyle(DR.cream)
-            Text("Add EPUB, PDF or text files with the + button.")
+            Text("EPUB, PDF and text files all work.")
                 .font(DR.sans(15))
-                .foregroundStyle(DR.cream.opacity(0.65))
+                .foregroundStyle(DR.cream.opacity(0.62))
+            HStack(spacing: 12) {
+                Button { importing = true } label: {
+                    Text("Add from Files")
+                        .font(DR.sans(16, weight: .semibold))
+                        .foregroundStyle(Color(rgb: "#121110"))
+                        .padding(.horizontal, 24)
+                        .frame(height: 48)
+                        .background(Capsule().fill(DR.cream))
+                }
+                Button { gettingBooks = true } label: {
+                    Text("Browse free classics")
+                        .font(DR.sans(16, weight: .medium))
+                        .foregroundStyle(DR.cream)
+                        .padding(.horizontal, 24)
+                        .frame(height: 48)
+                        .glass(Capsule())
+                }
+            }
+            .buttonStyle(PressableStyle())
+            .padding(.top, 16)
         }
     }
 
@@ -326,6 +300,23 @@ struct LibraryView: View {
         if minutes < 60 { return "\(minutes) min left" }
         let h = minutes / 60, m = minutes % 60
         return m == 0 ? "\(h) h left" : "\(h) h \(m) min left"
+    }
+}
+
+/// A plain, thin progress line.
+struct ProgressLine: View {
+    let value: Double
+    let height: CGFloat
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule().fill(DR.cream.opacity(0.15))
+                Capsule().fill(DR.cream).frame(width: max(height * 2, geo.size.width * CGFloat(min(1, max(0, value)))))
+            }
+        }
+        .frame(height: height)
+        .accessibilityHidden(true)
     }
 }
 

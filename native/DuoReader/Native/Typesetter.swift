@@ -292,6 +292,34 @@ struct PlacedDropCap {
     let origin: CGPoint
 }
 
+/// Where a word may be split: never a name, never the last word of a paragraph, and never
+/// leaving just a couple of letters behind.
+final class HyphenRules: NSObject, NSLayoutManagerDelegate {
+    private let text: NSString
+    init(text: NSString) { self.text = text }
+
+    func layoutManager(_ layoutManager: NSLayoutManager, shouldBreakLineByHyphenatingBeforeCharacterAt charIndex: Int) -> Bool {
+        func isLetter(_ i: Int) -> Bool {
+            guard i >= 0, i < text.length, let u = Unicode.Scalar(text.character(at: i)) else { return false }
+            return CharacterSet.letters.contains(u)
+        }
+        var start = charIndex, end = charIndex
+        while isLetter(start - 1) { start -= 1 }
+        while isLetter(end) { end += 1 }
+        guard charIndex - start >= 2, end - charIndex >= 3 else { return false }
+        if let first = Unicode.Scalar(text.character(at: start)), CharacterSet.uppercaseLetters.contains(first) { return false }
+        // Only punctuation left before the paragraph ends: this is its last word.
+        var i = end
+        while i < text.length, i < end + 4 {
+            let c = text.character(at: i)
+            if c == 10 { return false }
+            if c == 32 { return true }
+            i += 1
+        }
+        return i < text.length
+    }
+}
+
 /// One chapter laid out into pages, with real text views for selecting.
 /// Pages avoid a paragraph's first line stranded at the bottom or its last line alone at
 /// the top, and facing pages end on the same line.
@@ -300,6 +328,7 @@ final class ChapterLayout {
     let manager = NSLayoutManager()
     /// The chapter's characters, kept once (asking the storage each time copies the whole chapter).
     private let characters: NSString
+    private let hyphens: HyphenRules
     private(set) var containers: [NSTextContainer] = []
     private(set) var pageStarts: [Int] = []
     private(set) var dropCap: PlacedDropCap?
@@ -311,6 +340,8 @@ final class ChapterLayout {
     init(chapter: TypesetChapter, size: CGSize, padToEven: Bool) {
         storage = NSTextStorage(attributedString: chapter.text)
         characters = NSString(string: chapter.text.string)
+        hyphens = HyphenRules(text: characters)
+        manager.delegate = hyphens
         storage.addLayoutManager(manager)
         manager.allowsNonContiguousLayout = false
         let lineHeight = chapter.lineHeight

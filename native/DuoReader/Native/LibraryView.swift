@@ -19,7 +19,7 @@ struct LibraryView: View {
             let portrait = geo.size.height > geo.size.width
             let shelfHeight: CGFloat = min(128, geo.size.height * 0.16)
             ZStack {
-                background(book?.clothHex ?? "#17463a", size: geo.size)
+                background(book, size: geo.size)
 
                 // The Duo's hinge, barely there.
                 LinearGradient(colors: [.clear, .black.opacity(0.22), .white.opacity(0.05), .clear],
@@ -98,14 +98,25 @@ struct LibraryView: View {
 
     // MARK: - Pieces
 
-    private func background(_ hex: String, size: CGSize) -> some View {
-        let g = DR.ground(for: hex)
+    /// Books with cover art sit on a soft, blurred wash of that art (like album art in Music).
+    /// Drawn covers sit on their cloth color.
+    private func background(_ book: BookRecord?, size: CGSize) -> some View {
+        let g = DR.ground(for: book?.clothHex ?? "#17463a")
+        let wash = book.flatMap { store.backdrop(for: $0) }
         return ZStack {
             RadialGradient(colors: [g.top, g.mid, g.bottom], center: UnitPoint(x: 0.28, y: 0.3),
                            startRadius: 10, endRadius: max(size.width, size.height) * 0.85)
+            if let wash {
+                Image(uiImage: wash)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: size.width, height: size.height)
+                    .clipped()
+                    .overlay(Color.black.opacity(0.42))
+            }
             GrainOverlay(opacity: 0.12)
             // Vignette.
-            RadialGradient(colors: [.clear, .black.opacity(0.35)], center: .center,
+            RadialGradient(colors: [.clear, .black.opacity(0.4)], center: .center,
                            startRadius: min(size.width, size.height) * 0.35, endRadius: max(size.width, size.height) * 0.75)
         }
         .ignoresSafeArea()
@@ -289,11 +300,12 @@ struct LibraryView: View {
         if book.progress <= 0.001 {
             return count > 1 ? "\(count) chapters" : "Short story"
         }
-        let chapter = book.position.chapter
-        let numeral = book.currentNumeral.isEmpty ? "\(chapter + 1)" : book.currentNumeral
-        let of = count > 1 ? " of \(Roman.isNumeralLike(numeral) && Int(numeral) == nil ? Roman.numeral(count) : "\(count)")" : ""
+        // The chapter's own name: "IV · The Boscombe Valley Mystery", or "Chapter One".
+        let numeral = book.currentNumeral
         let title = book.currentChapterTitle
-        return "Chapter \(numeral)\(of)\(title.isEmpty || Roman.isNumeralLike(title) ? "" : " · \(title)")"
+        if !numeral.isEmpty && !title.isEmpty && !Roman.isNumeralLike(title) { return "\(numeral) · \(title)" }
+        if !title.isEmpty { return title }
+        return "Chapter \(book.position.chapter + 1)"
     }
 
     private func pageLine(_ book: BookRecord) -> String {

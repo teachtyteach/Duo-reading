@@ -1,5 +1,6 @@
 import Foundation
 import PDFKit
+import CoreImage
 import UIKit
 import WidgetKit
 
@@ -86,6 +87,33 @@ final class LibraryStore: ObservableObject {
         guard let img = UIImage(contentsOfFile: coverURL(for: book.id).path) else { return nil }
         coverCache[book.id] = img
         return img
+    }
+
+    private var backdropCache: [String: UIImage] = [:]
+    private static let ciContext = CIContext()
+
+    /// A small, heavily blurred copy of the cover, for the library background. Made once per book.
+    func backdrop(for book: BookRecord) -> UIImage? {
+        if let b = backdropCache[book.id] { return b }
+        guard let cover = coverImage(for: book), cover.size.width > 0 else { return nil }
+        let width: CGFloat = 90
+        let size = CGSize(width: width, height: (width * cover.size.height / cover.size.width).rounded())
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.preferredRange = .standard
+        let small = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+            cover.draw(in: CGRect(origin: .zero, size: size))
+        }
+        guard let cg = small.cgImage else { return nil }
+        let input = CIImage(cgImage: cg)
+        let blurred = input.clampedToExtent()
+            .applyingGaussianBlur(sigma: 7)
+            .applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 1.25, kCIInputBrightnessKey: -0.04])
+            .cropped(to: input.extent)
+        guard let out = Self.ciContext.createCGImage(blurred, from: input.extent) else { return nil }
+        let image = UIImage(cgImage: out)
+        backdropCache[book.id] = image
+        return image
     }
 
     /// Loads a book's text (or PDF) to read it.
@@ -208,6 +236,7 @@ final class LibraryStore: ObservableObject {
         guard let jpg = scaled.jpegData(compressionQuality: 0.88), var record = self.book(id) else { return }
         try? jpg.write(to: coverURL(for: id))
         coverCache[id] = nil
+        backdropCache[id] = nil
         record.hasCover = true
         record.clothHex = Self.clothColor(from: scaled) ?? record.clothHex
         update(record)

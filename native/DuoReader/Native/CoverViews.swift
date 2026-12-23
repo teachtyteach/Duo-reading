@@ -367,8 +367,9 @@ struct ChapterSegments: View {
 
     var body: some View {
         GeometryReader { geo in
-            let gap: CGFloat = weights.count > 40 ? 0 : 3
-            let usable = geo.size.width - gap * CGFloat(max(0, weights.count - 1))
+            let count = pieces.count
+            let gap: CGFloat = count > 1 ? 3 : 0
+            let usable = geo.size.width - gap * CGFloat(max(0, count - 1))
             HStack(spacing: gap) {
                 ForEach(Array(segments().enumerated()), id: \.offset) { item in
                     ZStack(alignment: .leading) {
@@ -382,8 +383,15 @@ struct ChapterSegments: View {
         .frame(height: 3)
     }
 
+    /// Up to 14 chapters show as separate pieces; more than that reads as noise, so it's one bar.
+    private var pieces: [Int] {
+        if weights.isEmpty { return [1] }
+        if weights.count > 14 { return [max(1, weights.reduce(0, +))] }
+        return weights
+    }
+
     private func segments() -> [(width: Double, filled: Double)] {
-        let list = weights.isEmpty ? [1] : weights
+        let list = pieces
         let sum = Double(list.reduce(0, +))
         var start = 0.0
         return list.map { w -> (width: Double, filled: Double) in

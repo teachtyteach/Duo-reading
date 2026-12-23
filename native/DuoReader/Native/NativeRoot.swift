@@ -82,6 +82,11 @@ struct NativeRoot: View {
         .onReceive(NotificationCenter.default.publisher(for: .duoContinueReading)) { _ in
             continueReading()
         }
+        .task {
+            // Once per book: look for a sharper cover online.
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            await store.upgradeAllCovers()
+        }
         .onAppear {
             if UserDefaults.standard.bool(forKey: "pendingContinue") {
                 UserDefaults.standard.set(false, forKey: "pendingContinue")

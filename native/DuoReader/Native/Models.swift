@@ -115,6 +115,8 @@ struct BookRecord: Codable, Identifiable, Hashable {
     var finished = false
     /// Where it was downloaded from, like "gutenberg:2701".
     var sourceID: String?
+    /// Set once the app has looked online for a sharper cover (optional so older libraries still load).
+    var coverChecked: Bool?
 
     var totalCharacters: Int { max(1, chapterWeights.reduce(0, +)) }
 

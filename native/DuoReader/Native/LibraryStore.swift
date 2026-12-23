@@ -141,7 +141,7 @@ final class LibraryStore: ObservableObject {
                 do {
                     let record = try await importFile(url)
                     added.append(record)
-                    if !record.hasCover { Task { await fetchCover(for: record.id) } }
+                    Task { await upgradeCover(for: record.id) }
                 } catch {
                     importMessage = "\(url.lastPathComponent): \(error.localizedDescription)"
                     try? await Task.sleep(nanoseconds: 2_500_000_000)
@@ -216,6 +216,79 @@ final class LibraryStore: ObservableObject {
         return record
     }
 
+    // MARK: - Covers
+
+    private func originalCoverURL(for id: String) -> URL { folder(for: id).appendingPathComponent("cover-original.jpg") }
+
+    func hasOriginalCover(_ id: String) -> Bool {
+        FileManager.default.fileExists(atPath: originalCoverURL(for: id).path)
+    }
+
+    /// Puts a new cover on a book. The first cover the book came with is kept, to go back to.
+    func setCover(_ image: UIImage, for id: String) {
+        guard var record = book(id) else { return }
+        try? FileManager.default.createDirectory(at: folder(for: id), withIntermediateDirectories: true)
+        let current = coverURL(for: id)
+        if record.hasCover, !hasOriginalCover(id), FileManager.default.fileExists(atPath: current.path) {
+            try? FileManager.default.copyItem(at: current, to: originalCoverURL(for: id))
+        }
+        let scaled = Self.scaled(image, maxHeight: 2400)
+        guard let jpg = scaled.jpegData(compressionQuality: 0.9) else { return }
+        try? jpg.write(to: current, options: .atomic)
+        coverCache[id] = nil
+        backdropCache[id] = nil
+        record.hasCover = true
+        record.coverChecked = true
+        record.clothHex = Self.clothColor(from: scaled) ?? record.clothHex
+        update(record)
+        saveNow()
+    }
+
+    /// Goes back to the cover that came with the book.
+    func restoreOriginalCover(_ id: String) {
+        guard hasOriginalCover(id), let data = try? Data(contentsOf: originalCoverURL(for: id)),
+              let image = UIImage(data: data) else { return }
+        setCover(image, for: id)
+    }
+
+    /// Uses the drawn clothbound cover instead of any art.
+    func useDrawnCover(_ id: String) {
+        guard var record = book(id) else { return }
+        let current = coverURL(for: id)
+        if record.hasCover, !hasOriginalCover(id), FileManager.default.fileExists(atPath: current.path) {
+            try? FileManager.default.copyItem(at: current, to: originalCoverURL(for: id))
+        }
+        try? FileManager.default.removeItem(at: current)
+        coverCache[id] = nil
+        backdropCache[id] = nil
+        record.hasCover = false
+        record.coverChecked = true
+        if !Self.palette.contains(record.clothHex) { record.clothHex = Self.palette[id.unicodeScalars.reduce(0) { ($0 &* 31 &+ Int($1.value)) & 0xffff } % Self.palette.count] }
+        update(record)
+        saveNow()
+    }
+
+    /// Looks online for a sharper cover and uses it if it's clearly better than what the book has.
+    /// Done once per book; drawn covers on the built-in classics are left alone.
+    func upgradeCover(for id: String) async {
+        guard let book = book(id), book.format != .builtin, book.coverChecked != true else { return }
+        let currentHeight = coverImage(for: book)?.size.height ?? 0
+        let found = await CoverFinder.best(title: book.title, author: book.author)
+        if let found, found.size.height > max(600, currentHeight * 1.25) {
+            setCover(found, for: id)
+        } else if var record = self.book(id) {
+            record.coverChecked = true
+            update(record)
+        }
+    }
+
+    /// Checks every added book once, one at a time, in the background.
+    func upgradeAllCovers() async {
+        for id in books.filter({ $0.format != .builtin && $0.coverChecked != true }).map(\.id) {
+            await upgradeCover(for: id)
+        }
+    }
+
     /// Finds real cover art on Open Library for a book that came without any.
     func fetchCover(for id: String) async {
         guard let book = book(id), !book.hasCover, book.format != .builtin else { return }
@@ -256,7 +329,7 @@ final class LibraryStore: ObservableObject {
         record.sourceID = sourceID
         update(record)
         saveNow()
-        if !record.hasCover { Task { await fetchCover(for: record.id) } }
+        Task { await upgradeCover(for: record.id) }
         return record
     }
 

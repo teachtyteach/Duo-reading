@@ -10,6 +10,7 @@ struct LibraryView: View {
 
     @State private var importing = false
     @State private var gettingBooks = false
+    @State private var coverFor: BookRecord?
     @State private var confirmRemove: BookRecord?
 
     var body: some View {
@@ -61,6 +62,9 @@ struct LibraryView: View {
             .animation(.easeInOut(duration: 0.55), value: book?.id)
         }
         .environment(\.colorScheme, .dark)
+        .sheet(item: $coverFor) { b in
+            CoverPickerView(book: b).environmentObject(store)
+        }
         .sheet(isPresented: $gettingBooks) {
             GetBooksView().environmentObject(store)
         }
@@ -167,6 +171,9 @@ struct LibraryView: View {
                 .transition(.asymmetric(insertion: .scale(scale: 0.94).combined(with: .opacity), removal: .opacity))
         }
         .buttonStyle(PressableStyle())
+        .contextMenu {
+            Button { coverFor = book } label: { Label("Change Cover…", systemImage: "photo.on.rectangle") }
+        }
         .accessibilityHint("Opens the book")
     }
 
@@ -270,6 +277,7 @@ struct LibraryView: View {
                         }
                         .contextMenu {
                             Button { onOpen(b) } label: { Label("Open", systemImage: "book") }
+                            Button { coverFor = b } label: { Label("Change Cover…", systemImage: "photo.on.rectangle") }
                             Button(role: .destructive) { confirmRemove = b } label: { Label("Remove", systemImage: "trash") }
                         }
                     }

@@ -5,6 +5,8 @@ import UniformTypeIdentifiers
 struct LibraryView: View {
     @EnvironmentObject private var store: LibraryStore
     var onOpen: (BookRecord) -> Void
+    /// False while a book is open on top; then the big cover stops following the phone's tilt.
+    var active = true
 
     @State private var importing = false
     @State private var gettingBooks = false
@@ -149,7 +151,7 @@ struct LibraryView: View {
         Button {
             onOpen(book)
         } label: {
-            Book3D(book: book, height: max(160, height), shimmer: true)
+            Book3D(book: book, height: max(160, height), shimmer: active)
                 .id(book.id)
                 .transition(.asymmetric(insertion: .scale(scale: 0.94).combined(with: .opacity), removal: .opacity))
         }
@@ -231,13 +233,22 @@ struct LibraryView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(alignment: .bottom, spacing: 24) {
                     ForEach(store.sortedByRecent) { b in
-                        VStack(spacing: 7) {
+                        VStack(spacing: 6) {
                             Book3D(book: b, height: height)
+                            // How far you are in each book, as a thin line under it.
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(DR.cream.opacity(0.14))
+                                Capsule().fill(DR.gold)
+                                    .frame(width: (height * 0.6) * CGFloat(min(1, max(0, b.progress))))
+                            }
+                            .frame(width: height * 0.6, height: 2)
+                            .opacity(b.progress > 0.001 ? 1 : 0)
                             Circle()
                                 .fill(DR.gold)
                                 .frame(width: 4, height: 4)
                                 .opacity(b.id == store.current?.id ? 1 : 0)
                         }
+                        .accessibilityValue(b.progress > 0.001 ? "\(Int((b.progress * 100).rounded())) percent read" : "Not started")
                         .onTapGesture {
                             if b.id == store.current?.id {
                                 onOpen(b)

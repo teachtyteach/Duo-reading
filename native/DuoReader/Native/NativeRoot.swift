@@ -24,7 +24,7 @@ struct NativeRoot: View {
                 if folded {
                     OuterCoverView()
                 } else {
-                    LibraryView(onOpen: { openBook($0) })
+                    LibraryView(onOpen: { openBook($0) }, active: session == nil)
                     if let session {
                         ReaderScreen(session: session, spread: spread, onClose: closeBook)
                             .transition(.asymmetric(

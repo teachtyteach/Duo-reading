@@ -33,8 +33,7 @@ struct NativeRoot: View {
     @State private var hinge = HingeBox()
     /// Counts openings, so a slow book can't appear over one you opened after it.
     @State private var opening = 0
-    /// From folding shut until the inner screen has finished opening: the cover-to-pages picture is
-    /// in place and waiting, so it's there in the inner screen's very first frame.
+    /// From folding shut until the pages are showing on the inner screen.
     @State private var unfolding = false
     /// The library is only built once the opening has finished, to keep that moment free of work.
     @State private var libraryReady = true
@@ -61,7 +60,7 @@ struct NativeRoot: View {
                         .zIndex(1)
                 }
                 if unfolding {
-                    UnfoldVeil(hinge: hinge, cover: openingCover,
+                    UnfoldVeil(cover: openingCover,
                                isReady: { session?.pages?.isReady == true }, onDone: opened)
                         .ignoresSafeArea()
                         .accessibilityHidden(true)
@@ -102,6 +101,9 @@ struct NativeRoot: View {
                         // Unfolded right after a swipe: open the book that was showing.
                         store.outerChoice = nil
                         choose(id)
+                    }
+                    if let session, session.pages?.isReady == true {
+                        session.wake(openness: hinge.full ? nil : hinge.openness)
                     }
                     // Normally the pages are already there. If not, they load behind the cover.
                     if session == nil, let book = store.current { openBook(book, animated: false) }
@@ -193,12 +195,8 @@ struct NativeRoot: View {
     private func opened() {
         unfolding = false
         guard let session else { libraryReady = true; return }
-        session.wake(openness: hinge.full ? nil : hinge.openness)
-        if hinge.full {
-            UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.6)
-            FoldFeel.shared.settledOpen()
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+        if session.quiet { session.wake(openness: hinge.full ? nil : hinge.openness) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
             guard !hinge.folded else { return }
             session.markOpened()
             libraryReady = true

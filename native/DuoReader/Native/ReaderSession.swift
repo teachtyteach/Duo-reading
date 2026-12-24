@@ -307,16 +307,13 @@ final class ReaderSession: ObservableObject {
         pages?.park()
     }
 
-    /// The Duo has finished opening. If it's being held partway, the pages ease into that bend.
+    /// The inner screen is on: from here the pages follow your hand.
     func wake(openness: Double?) {
         quiet = false
         hingeOpenness = openness
-        wasFullyOpen = openness == nil
-        guard let openness else { return }
-        pages?.animateOpenness(to: CGFloat(openness), duration: 0.5)
-        updatePaperback(openness: openness, fullyOpen: false)
-        let stand = openness > 0.3 && openness < 0.85
-        withAnimation(.spring(response: 0.45, dampingFraction: 0.85)) { standing = stand }
+        // Still on its way: landing flat is felt when it gets there.
+        wasFullyOpen = false
+        hingeMoved(openness: openness ?? 1, fullyOpen: openness == nil)
     }
 
     /// The Duo's hinge moved. Pages bow and darken as it folds and flatten as it opens.
@@ -332,9 +329,8 @@ final class ReaderSession: ObservableObject {
             pages?.setOpenness(1)
         }
         if fullyOpen && !wasFullyOpen {
-            // Settled flat: a soft landing, and the paper gives a little.
+            // Settled flat: a soft landing.
             UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.7)
-            pages?.settleBounce()
             FoldFeel.shared.settledOpen()
         } else if !fullyOpen && wasFullyOpen {
             UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.4)
@@ -349,13 +345,13 @@ final class ReaderSession: ObservableObject {
         let enabled = UserDefaults.standard.object(forKey: "paperbackMode") as? Bool ?? true
         let spread = pages?.spread ?? false
         if paperback {
-            if fullyOpen || openness < 0.38 || openness > 0.93 || !enabled || !spread {
+            if fullyOpen || abs(openness - paperbackRest) > 0.07 || !enabled || !spread {
                 paperback = false
                 // The pages ease from flat back into following the hinge.
             }
             return
         }
-        let inRange = !fullyOpen && openness >= 0.45 && openness <= 0.88 && enabled && spread
+        let inRange = !fullyOpen && openness >= 0.45 && enabled && spread
         if inRange {
             // Only once the Duo is held still: moving it starts the wait again.
             if paperbackPending != nil, abs(openness - paperbackRest) < 0.012 { return }
@@ -364,7 +360,8 @@ final class ReaderSession: ObservableObject {
             let work = DispatchWorkItem { [weak self] in
                 guard let self else { return }
                 self.paperbackPending = nil
-                guard let current = self.hingeOpenness, current >= 0.42, current <= 0.9 else { return }
+                guard let current = self.hingeOpenness, current >= 0.42 else { return }
+                self.paperbackRest = current
                 self.paperback = true
                 withAnimation(.easeOut(duration: 0.2)) { self.showControls = false }
                 self.pages?.animateOpenness(to: 1, duration: 0.35)
